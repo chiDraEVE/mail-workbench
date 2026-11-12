@@ -9,6 +9,7 @@ START TRANSACTION;
 DELETE FROM email_observations;
 DELETE FROM email_processing;
 DELETE FROM email_imports;
+DELETE FROM job_trello_cards;
 DELETE FROM job_publications;
 DELETE FROM jobs;
 DELETE FROM company_addresses;

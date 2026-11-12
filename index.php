@@ -48,6 +48,12 @@ $pageError = null;
 $jobs = [];
 $publicationsByJob = [];
 $jobsByPublicationUrl = [];
+$trelloLists = [];
+$trelloLabels = [];
+$trelloCardsById = [];
+$trelloError = null;
+$trelloMessage = null;
+$trelloReady = false;
 $totalJobs = 0;
 $pageNumber = filter_input(INPUT_GET, 'page', FILTER_VALIDATE_INT);
 $pageNumber = max(1, $pageNumber === false || $pageNumber === null ? 1 : $pageNumber);
@@ -55,7 +61,6 @@ $platform = $_GET['platform'] ?? '';
 $platform = is_string($platform) ? $platform : '';
 $period = $_GET['period'] ?? 'all';
 $period = is_string($period) && in_array($period, ['all', '1', '3', '6'], true) ? $period : 'all';
-$showArchived = ($_GET['show_archived'] ?? '') === '1';
 $sort = $_GET['sort'] ?? 'recent';
 $sort = is_string($sort) ? $sort : 'recent';
 $sortOrders = [
@@ -88,6 +93,108 @@ if ($missingSettings !== []) {
         ]);
         $connection->query('SELECT 1');
         $databaseConnected = true;
+
+        $missingTrelloSettings = [];
+        foreach ([
+            'TRELLO_API_KEY' => $trelloApiKey,
+            'TRELLO_API_TOKEN' => $trelloApiToken,
+            'TRELLO_BOARD_ID' => $trelloBoardId,
+        ] as $name => $value) {
+            if ($value === null || trim($value) === '') {
+                $missingTrelloSettings[] = $name;
+            }
+        }
+        if ($missingTrelloSettings !== []) {
+            $trelloError = 'Trello-Einstellungen fehlen: ' . implode(', ', $missingTrelloSettings) . '.';
+        } else {
+            try {
+                $trelloLists = trelloRequest(
+                    'GET', 'boards/' . rawurlencode($trelloBoardId) . '/lists',
+                    $trelloApiKey, $trelloApiToken,
+                    ['filter' => 'open', 'fields' => 'id,name,closed']
+                );
+                $trelloLabels = trelloRequest(
+                    'GET', 'boards/' . rawurlencode($trelloBoardId) . '/labels',
+                    $trelloApiKey, $trelloApiToken,
+                    ['limit' => 1000, 'fields' => 'id,name,color']
+                );
+                $trelloCards = trelloRequest(
+                    'GET', 'boards/' . rawurlencode($trelloBoardId) . '/cards',
+                    $trelloApiKey, $trelloApiToken,
+                    [
+                        'filter' => 'all',
+                        'limit' => 1000,
+                        'fields' => 'id,idBoard,idList,name,closed,url,shortUrl',
+                        'attachments' => 'true',
+                        'attachment_fields' => 'name,url',
+                    ]
+                );
+                foreach ($trelloCards as $trelloCard) {
+                    if (!empty($trelloCard['id'])) {
+                        $trelloCardsById[(string) $trelloCard['id']] = $trelloCard;
+                    }
+                }
+                $trelloReady = true;
+
+                // Existing email publications provide the strongest automatic
+                // match between a Trello card and a database job.
+                $publicationLookup = $connection->query(
+                    'SELECT p.job_id, p.url, p.normalized_url
+                     FROM job_publications AS p'
+                );
+                $jobsByPublicationUrl = [];
+                foreach ($publicationLookup->fetchAll() as $knownPublication) {
+                    $normalizedPublicationUrl = normalizeTrelloListingUrl(
+                        $knownPublication['normalized_url'] ?: $knownPublication['url']
+                    );
+                    if ($normalizedPublicationUrl !== '') {
+                        $jobsByPublicationUrl[$normalizedPublicationUrl][(int) $knownPublication['job_id']] = true;
+                    }
+                }
+
+                $jobCardsFromAttachments = [];
+                foreach ($trelloCards as $trelloCard) {
+                    foreach ($trelloCard['attachments'] ?? [] as $attachment) {
+                        $attachmentUrl = normalizeTrelloListingUrl((string) ($attachment['url'] ?? ''));
+                        foreach (array_keys($jobsByPublicationUrl[$attachmentUrl] ?? []) as $matchedJobId) {
+                            $jobCardsFromAttachments[$matchedJobId][(string) $trelloCard['id']] = true;
+                        }
+                    }
+                }
+                $existingMappings = $connection->query(
+                    'SELECT job_id, trello_card_id FROM job_trello_cards'
+                )->fetchAll();
+                $mappedJobIds = [];
+                $existingCardByJob = [];
+                foreach ($existingMappings as $mapping) {
+                    $mappedJobIds[(int) $mapping['job_id']] = true;
+                    $existingCardByJob[(int) $mapping['job_id']] = (string) $mapping['trello_card_id'];
+                }
+                $insertMapping = $connection->prepare(
+                    'INSERT IGNORE INTO job_trello_cards
+                     (job_id, trello_board_id, trello_card_id, linked_via)
+                     VALUES (:job_id, :board_id, :card_id, \'attachment_url\')'
+                );
+                foreach ($jobCardsFromAttachments as $matchedJobId => $cardIds) {
+                    if (isset($mappedJobIds[$matchedJobId]) || count($cardIds) !== 1) {
+                        continue;
+                    }
+                    $cardId = (string) array_key_first($cardIds);
+                    $insertMapping->execute([
+                        ':job_id' => (int) $matchedJobId,
+                        ':board_id' => $trelloBoardId,
+                        ':card_id' => $cardId,
+                    ]);
+                    if ($insertMapping->rowCount() > 0) {
+                        $mappedJobIds[(int) $matchedJobId] = true;
+                        $existingCardByJob[(int) $matchedJobId] = $cardId;
+                    }
+                }
+            } catch (RuntimeException $exception) {
+                $trelloError = $exception->getMessage();
+                $trelloReady = false;
+            }
+        }
 
         if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'save_job') {
             $jobId = filter_input(INPUT_POST, 'job_id', FILTER_VALIDATE_INT);
@@ -127,8 +234,140 @@ if ($missingSettings !== []) {
             exit;
         }
 
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['action'] ?? '', ['link_trello_card', 'create_trello_card'], true)) {
+            $jobId = filter_input(INPUT_POST, 'job_id', FILTER_VALIDATE_INT);
+            if (!$trelloReady) {
+                $trelloMessage = 'Die Trello-API ist nicht verfügbar; die Zuordnung wurde nicht gespeichert.';
+            } elseif (!$jobId) {
+                $trelloMessage = 'Ungültige Job-ID.';
+            } else {
+                $existingMappingStatement = $connection->prepare(
+                    'SELECT trello_card_id FROM job_trello_cards WHERE job_id=:job_id'
+                );
+                $existingMappingStatement->execute([':job_id' => $jobId]);
+                $existingCardId = $existingMappingStatement->fetchColumn();
+                if ($existingCardId !== false) {
+                    $trelloMessage = 'Dieser Job ist bereits einer Trello-Karte zugeordnet.';
+                } elseif (($_POST['action'] ?? '') === 'link_trello_card') {
+                    $cardId = trim((string) ($_POST['trello_card_id'] ?? ''));
+                    if ($cardId === '') {
+                        $trelloMessage = 'Bitte gib eine Trello-Karten-ID ein.';
+                    } else {
+                        try {
+                            $card = $trelloCardsById[$cardId] ?? trelloRequest(
+                                'GET', 'cards/' . rawurlencode($cardId),
+                                $trelloApiKey, $trelloApiToken,
+                                ['fields' => 'id,idBoard,idList,name,closed']
+                            );
+                            if (($card['idBoard'] ?? '') !== $trelloBoardId) {
+                                $trelloMessage = 'Die Karte gehört nicht zum konfigurierten Trello-Board.';
+                            } else {
+                                $insertMapping = $connection->prepare(
+                                    'INSERT INTO job_trello_cards
+                                     (job_id, trello_board_id, trello_card_id, linked_via)
+                                     VALUES (:job_id, :board_id, :card_id, \'manual\')'
+                                );
+                                $insertMapping->execute([
+                                    ':job_id' => $jobId,
+                                    ':board_id' => $trelloBoardId,
+                                    ':card_id' => (string) $card['id'],
+                                ]);
+                                $query = http_build_query(['notice' => 'linked']);
+                                header('Location: ?' . $query);
+                                exit;
+                            }
+                        } catch (RuntimeException $exception) {
+                            $trelloMessage = $exception->getMessage();
+                        } catch (PDOException $exception) {
+                            $trelloMessage = 'Die Job-Karten-Zuordnung konnte nicht gespeichert werden.';
+                        }
+                    }
+                } else {
+                    $listId = trim((string) ($_POST['trello_list_id'] ?? ''));
+                    $allowedListIds = array_column($trelloLists, 'id');
+                    $labelIds = $_POST['trello_label_ids'] ?? [];
+                    $labelIds = is_array($labelIds)
+                        ? array_values(array_intersect(array_map('strval', $labelIds), array_map('strval', array_column($trelloLabels, 'id'))))
+                        : [];
+                    if (!in_array($listId, array_map('strval', $allowedListIds), true)) {
+                        $trelloMessage = 'Bitte wähle eine gültige offene Trello-Liste.';
+                    } else {
+                        try {
+                            $jobStatement = $connection->prepare(
+                                'SELECT j.title, j.location, j.work_mode, c.name AS company_name
+                                 FROM jobs AS j LEFT JOIN companies AS c ON c.id=j.employer_company_id
+                                 WHERE j.id=:id'
+                            );
+                            $jobStatement->execute([':id' => $jobId]);
+                            $jobForCard = $jobStatement->fetch();
+                            if (!$jobForCard) {
+                                throw new RuntimeException('Job nicht gefunden.');
+                            }
+                            $descriptionLines = [];
+                            if ($jobForCard['company_name']) {
+                                $descriptionLines[] = 'Unternehmen: ' . $jobForCard['company_name'];
+                            }
+                            if ($jobForCard['location']) {
+                                $descriptionLines[] = 'Ort: ' . $jobForCard['location'];
+                            }
+                            if ($jobForCard['work_mode']) {
+                                $descriptionLines[] = 'Arbeitsmodell: ' . $jobForCard['work_mode'];
+                            }
+                            $card = trelloRequest(
+                                'POST', 'cards', $trelloApiKey, $trelloApiToken,
+                                [
+                                    'idList' => $listId,
+                                    'name' => $jobForCard['title'],
+                                    'desc' => implode("\n", $descriptionLines),
+                                    'idLabels' => $labelIds,
+                                ]
+                            );
+                            $cardId = (string) ($card['id'] ?? '');
+                            if ($cardId === '') {
+                                throw new RuntimeException('Trello hat keine Karten-ID zurückgegeben.');
+                            }
+                            $insertMapping = $connection->prepare(
+                                'INSERT INTO job_trello_cards
+                                 (job_id, trello_board_id, trello_card_id, linked_via)
+                                 VALUES (:job_id, :board_id, :card_id, \'created\')'
+                            );
+                            $insertMapping->execute([
+                                ':job_id' => $jobId,
+                                ':board_id' => $trelloBoardId,
+                                ':card_id' => $cardId,
+                            ]);
+
+                            $urlStatement = $connection->prepare(
+                                'SELECT url FROM job_publications WHERE job_id=:job_id ORDER BY id'
+                            );
+                            $urlStatement->execute([':job_id' => $jobId]);
+                            $attachmentErrors = 0;
+                            foreach ($urlStatement->fetchAll(PDO::FETCH_COLUMN) as $publicationUrl) {
+                                try {
+                                    trelloRequest(
+                                        'POST', 'cards/' . rawurlencode($cardId) . '/attachments',
+                                        $trelloApiKey, $trelloApiToken,
+                                        ['url' => $publicationUrl]
+                                    );
+                                } catch (RuntimeException $exception) {
+                                    $attachmentErrors++;
+                                }
+                            }
+                            $notice = $attachmentErrors > 0 ? 'created_attachment_warning' : 'created';
+                            header('Location: ?' . http_build_query(['notice' => $notice]));
+                            exit;
+                        } catch (RuntimeException $exception) {
+                            $trelloMessage = $exception->getMessage();
+                        } catch (PDOException $exception) {
+                            $trelloMessage = 'Die Karte wurde möglicherweise erstellt, die Zuordnung konnte aber nicht gespeichert werden. Prüfe Trello, bevor du es erneut versuchst.';
+                        }
+                    }
+                }
+            }
+        }
+
         $availablePlatforms = $connection->query('SELECT DISTINCT platform FROM job_publications ORDER BY platform')->fetchAll(PDO::FETCH_COLUMN);
-        $where = [];
+        $where = ['NOT EXISTS (SELECT 1 FROM job_trello_cards jtc WHERE jtc.job_id=j.id)'];
         $filterParameters = [];
         if ($platform !== '') {
             $where[] = 'EXISTS (SELECT 1 FROM job_publications fp WHERE fp.job_id=j.id AND fp.platform=:platform)';
@@ -200,18 +439,6 @@ if ($missingSettings !== []) {
             }
         }
 
-        $publicationLookup = $connection->query(
-            'SELECT p.job_id, p.url, p.normalized_url, j.title, c.name AS company_name
-             FROM job_publications AS p
-             JOIN jobs AS j ON j.id=p.job_id
-             LEFT JOIN companies AS c ON c.id=j.employer_company_id'
-        );
-        foreach ($publicationLookup->fetchAll() as $knownPublication) {
-            $normalizedPublicationUrl = normalizeTrelloListingUrl($knownPublication['normalized_url'] ?: $knownPublication['url']);
-            if ($normalizedPublicationUrl !== '' && !isset($jobsByPublicationUrl[$normalizedPublicationUrl])) {
-                $jobsByPublicationUrl[$normalizedPublicationUrl] = $knownPublication;
-            }
-        }
     } catch (PDOException $exception) {
         http_response_code(503);
         error_log('Mail Workbench database connection failed: ' . $exception->getMessage());
@@ -227,28 +454,39 @@ function escape(string $value): string
     return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
-function trelloGet(
+function lowercase(string $value): string
+{
+    return function_exists('mb_strtolower') ? mb_strtolower($value) : strtolower($value);
+}
+
+function trelloRequest(
+    string $method,
     string $path,
     string $apiKey,
     string $apiToken,
-    string $fields,
-    array $extraParameters = []
+    array $parameters = []
 ): array
 {
-    $query = http_build_query(array_merge([
-        'key' => $apiKey,
-        'token' => $apiToken,
-        'fields' => $fields,
-    ], $extraParameters));
+    $queryParameters = ['key' => $apiKey, 'token' => $apiToken];
+    $body = null;
+    $headers = "Accept: application/json\r\n";
+    if (strtoupper($method) === 'GET') {
+        $queryParameters = array_merge($queryParameters, $parameters);
+    } else {
+        $body = json_encode($parameters, JSON_THROW_ON_ERROR);
+        $headers .= "Content-Type: application/json\r\n";
+    }
+    $query = http_build_query($queryParameters);
     $context = stream_context_create([
         'http' => [
-            'method' => 'GET',
-            'header' => "Accept: application/json\r\n",
+            'method' => strtoupper($method),
+            'header' => $headers,
+            'content' => $body ?? '',
             'timeout' => 15,
             'ignore_errors' => true,
         ],
     ]);
-    $body = @file_get_contents('https://api.trello.com/1/' . ltrim($path, '/') . '?' . $query, false, $context);
+    $responseBody = @file_get_contents('https://api.trello.com/1/' . ltrim($path, '/') . '?' . $query, false, $context);
     $statusLine = $http_response_header[0] ?? '';
     if (!preg_match('/\s(\d{3})\s/', $statusLine, $match)) {
         throw new RuntimeException('Keine HTTP-Antwort von Trello erhalten.');
@@ -257,7 +495,7 @@ function trelloGet(
     if ($status < 200 || $status >= 300) {
         throw new RuntimeException('Trello antwortete mit HTTP ' . $status . '.');
     }
-    $data = json_decode((string) $body, true);
+    $data = json_decode((string) $responseBody, true);
     if (!is_array($data)) {
         throw new RuntimeException('Trello lieferte keine gültige JSON-Antwort.');
     }
@@ -289,56 +527,6 @@ function normalizeTrelloListingUrl(string $url): string
     return $scheme . '://' . $host . $path . ($query ? '?' . http_build_query($query) : '');
 }
 
-$trelloLists = [];
-$trelloError = null;
-$missingTrelloSettings = [];
-foreach ([
-    'TRELLO_API_KEY' => $trelloApiKey,
-    'TRELLO_API_TOKEN' => $trelloApiToken,
-    'TRELLO_BOARD_ID' => $trelloBoardId,
-] as $name => $value) {
-    if ($value === null || trim($value) === '') {
-        $missingTrelloSettings[] = $name;
-    }
-}
-if ($missingTrelloSettings !== []) {
-    $trelloError = 'Trello-Einstellungen fehlen: ' . implode(', ', $missingTrelloSettings) . '.';
-} else {
-    try {
-        $trelloLists = trelloGet(
-            'boards/' . rawurlencode($trelloBoardId) . '/lists',
-            $trelloApiKey,
-            $trelloApiToken,
-            'id,name,closed',
-            ['filter' => 'all']
-        );
-        foreach ($trelloLists as &$trelloList) {
-            $trelloList['cards'] = trelloGet(
-                'lists/' . rawurlencode((string) ($trelloList['id'] ?? '')) . '/cards',
-                $trelloApiKey,
-                $trelloApiToken,
-                'id,name,desc,url,shortUrl,closed,idList',
-                ['filter' => 'all', 'attachments' => 'true', 'attachment_fields' => 'name,url']
-            );
-            if (!$showArchived) {
-                $trelloList['cards'] = array_values(array_filter(
-                    $trelloList['cards'],
-                    static fn (array $card): bool => empty($card['closed'])
-                ));
-            }
-        }
-        unset($trelloList);
-        if (!$showArchived) {
-            $trelloLists = array_values(array_filter(
-                $trelloLists,
-                static fn (array $list): bool => empty($list['closed'])
-            ));
-        }
-    } catch (RuntimeException $exception) {
-        $trelloLists = [];
-        $trelloError = $exception->getMessage();
-    }
-}
 ?>
 <!doctype html>
 <html lang="de">
@@ -361,9 +549,8 @@ if ($missingTrelloSettings !== []) {
         .edit-form label { display: grid; gap: .2rem; }
         input, select, button { font: inherit; padding: .35rem; }
         .pagination { justify-content: space-between; }
-        .trello-list { margin: 1rem 0; padding: .75rem 1rem; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); border-radius: .5rem; }
-        .trello-card { margin: .75rem 0; }
-        .trello-card-desc { white-space: pre-wrap; color: GrayText; }
+        .trello-assign { margin: .75rem 0; padding: .75rem; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: .4rem; }
+        .trello-labels { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: .5rem 0; }
     </style>
 </head>
 <body>
@@ -381,89 +568,23 @@ if ($missingTrelloSettings !== []) {
             <a href="docs/trello-integration.de.md">Trello-Anleitung</a>
         </nav>
 
-        <section aria-labelledby="trello-heading">
-            <h2 id="trello-heading">Trello-Board</h2>
-            <form class="sort-form" method="get">
-                <?php foreach (['page', 'sort', 'platform', 'period'] as $keptParameter): ?>
-                    <?php if (isset($_GET[$keptParameter]) && is_scalar($_GET[$keptParameter])): ?>
-                        <input type="hidden" name="<?= escape($keptParameter) ?>" value="<?= escape((string) $_GET[$keptParameter]) ?>">
-                    <?php endif; ?>
-                <?php endforeach; ?>
-                <label><input type="checkbox" name="show_archived" value="1" <?= $showArchived ? 'checked' : '' ?>> Archivierte Listen und Karten anzeigen</label>
-                <button type="submit">Trello-Ansicht aktualisieren</button>
-            </form>
-            <?php if ($trelloError !== null): ?>
-                <p class="status" role="status"><?= escape($trelloError) ?></p>
-            <?php elseif ($trelloLists === []): ?>
-                <p>Das Board enthält keine offenen Listen.</p>
-            <?php else: ?>
-                <?php foreach ($trelloLists as $trelloList): ?>
-                    <details class="trello-list">
-                        <summary><?= escape((string) ($trelloList['name'] ?? 'Liste')) ?><?= !empty($trelloList['closed']) ? ' (archiviert)' : '' ?> · <?= count($trelloList['cards'] ?? []) ?> Karten</summary>
-                        <?php if (($trelloList['cards'] ?? []) === []): ?>
-                            <p>Keine Karten in dieser Liste.</p>
-                        <?php else: ?>
-                            <?php foreach ($trelloList['cards'] as $trelloCard): ?>
-                                <?php
-                                $cardUrl = (string) ($trelloCard['url'] ?? $trelloCard['shortUrl'] ?? '');
-                                $cardUrlParts = parse_url($cardUrl);
-                                $safeCardUrl = is_array($cardUrlParts)
-                                    && strtolower($cardUrlParts['scheme'] ?? '') === 'https'
-                                    && strtolower($cardUrlParts['host'] ?? '') === 'trello.com';
-                                ?>
-                                <article class="trello-card">
-                                    <?php if ($safeCardUrl): ?>
-                                        <a href="<?= escape($cardUrl) ?>" target="_blank" rel="noopener noreferrer">
-                                            <?= escape((string) ($trelloCard['name'] ?? 'Karte ohne Titel')) ?> ↗
-                                        </a>
-                                    <?php else: ?>
-                                        <strong><?= escape((string) ($trelloCard['name'] ?? 'Karte ohne Titel')) ?></strong>
-                                    <?php endif; ?>
-                                    <?php if (!empty($trelloCard['desc'])): ?>
-                                        <div class="trello-card-desc"><?= escape((string) $trelloCard['desc']) ?></div>
-                                    <?php endif; ?>
-                                    <?php if (!empty($trelloCard['closed'])): ?>
-                                        <div class="publication-meta">Archiviert</div>
-                                    <?php endif; ?>
-                                    <?php foreach ($trelloCard['attachments'] ?? [] as $attachment): ?>
-                                        <?php
-                                        $attachmentUrl = (string) ($attachment['url'] ?? '');
-                                        $attachmentParts = parse_url($attachmentUrl);
-                                        $safeAttachmentUrl = is_array($attachmentParts)
-                                            && in_array(strtolower($attachmentParts['scheme'] ?? ''), ['http', 'https'], true);
-                                        $normalizedAttachmentUrl = normalizeTrelloListingUrl($attachmentUrl);
-                                        $matchedJob = $normalizedAttachmentUrl !== ''
-                                            ? ($jobsByPublicationUrl[$normalizedAttachmentUrl] ?? null)
-                                            : null;
-                                        ?>
-                                        <?php if ($safeAttachmentUrl): ?>
-                                            <div class="publication-meta">
-                                                Anhang:
-                                                <a href="<?= escape($attachmentUrl) ?>" target="_blank" rel="noopener noreferrer">
-                                                    <?= escape((string) ($attachment['name'] ?? $attachmentUrl)) ?>
-                                                </a>
-                                                <?php if ($matchedJob): ?>
-                                                    · DB-Job #<?= (int) $matchedJob['job_id'] ?>:
-                                                    <?= escape((string) $matchedJob['title']) ?>
-                                                    <?php if ($matchedJob['company_name']): ?> (<?= escape((string) $matchedJob['company_name']) ?>)<?php endif; ?>
-                                                <?php else: ?>
-                                                    · Kein URL-Treffer in der Job-Datenbank
-                                                <?php endif; ?>
-                                            </div>
-                                        <?php endif; ?>
-                                    <?php endforeach; ?>
-                                </article>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
-                    </details>
-                <?php endforeach; ?>
-            <?php endif; ?>
-        </section>
-
         <?php if ($databaseConnected): ?>
             <section aria-labelledby="jobs-heading">
-                <h2 id="jobs-heading">Stellenanzeigen</h2>
-                <p><?= number_format($totalJobs, 0, ',', '.') ?> Jobs in der Datenbank</p>
+                <h2 id="jobs-heading">Jobs ohne Trello-Zuordnung</h2>
+                <p><?= number_format($totalJobs, 0, ',', '.') ?> nicht zugeordnete Jobs</p>
+                <?php if ($trelloError !== null): ?>
+                    <p class="status" role="status">Trello-Abgleich nicht verfügbar: <?= escape($trelloError) ?>. Die Zuordnungsliste kann dadurch unvollständig sein; neue Karten und Verknüpfungen sind deaktiviert.</p>
+                <?php endif; ?>
+                <?php if ($trelloMessage !== null): ?>
+                    <p class="status" role="status"><?= escape($trelloMessage) ?></p>
+                <?php endif; ?>
+                <?php if (($_GET['notice'] ?? '') === 'linked'): ?>
+                    <p class="status" role="status">Job wurde einer vorhandenen Trello-Karte zugeordnet.</p>
+                <?php elseif (($_GET['notice'] ?? '') === 'created'): ?>
+                    <p class="status" role="status">Trello-Karte wurde erstellt und dem Job zugeordnet.</p>
+                <?php elseif (($_GET['notice'] ?? '') === 'created_attachment_warning'): ?>
+                    <p class="status" role="status">Trello-Karte wurde erstellt und zugeordnet, aber mindestens ein Anzeigen-Link konnte nicht als Anhang hinzugefügt werden.</p>
+                <?php endif; ?>
                 <form class="sort-form" method="get">
                     <label for="platform">Plattform</label>
                     <select id="platform" name="platform">
@@ -554,6 +675,45 @@ if ($missingTrelloSettings !== []) {
                                     </div>
                                 </div>
                             <?php endforeach; ?>
+
+                            <details class="trello-assign">
+                                <summary>Bestehender Trello-Karte zuordnen</summary>
+                                <form method="post" class="sort-form">
+                                    <input type="hidden" name="action" value="link_trello_card">
+                                    <input type="hidden" name="job_id" value="<?= (int) $job['id'] ?>">
+                                    <label>Karten-ID<input name="trello_card_id" required placeholder="Trello-Karten-ID"></label>
+                                    <button type="submit" <?= !$trelloReady ? 'disabled' : '' ?>>Zuordnen</button>
+                                </form>
+                                <p class="publication-meta">Mehrere DB-Jobs dürfen derselben Trello-Karte zugeordnet werden.</p>
+                            </details>
+
+                            <details class="trello-assign">
+                                <summary>Neue Trello-Karte erstellen</summary>
+                                <form method="post">
+                                    <input type="hidden" name="action" value="create_trello_card">
+                                    <input type="hidden" name="job_id" value="<?= (int) $job['id'] ?>">
+                                    <label for="trello-list-<?= (int) $job['id'] ?>">Ziel-Liste</label>
+                                    <select id="trello-list-<?= (int) $job['id'] ?>" name="trello_list_id" required>
+                                        <?php foreach ($trelloLists as $trelloList): ?>
+                                            <?php if (empty($trelloList['closed'])): ?>
+                                                <option value="<?= escape((string) $trelloList['id']) ?>" <?= strcasecmp((string) $trelloList['name'], 'Stellenanzeige') === 0 ? 'selected' : '' ?>><?= escape((string) $trelloList['name']) ?></option>
+                                            <?php endif; ?>
+                                        <?php endforeach; ?>
+                                    </select>
+                                    <fieldset>
+                                        <legend>Labels</legend>
+                                        <div class="trello-labels">
+                                            <?php foreach ($trelloLabels as $trelloLabel): ?>
+                                                <label>
+                                                    <input type="checkbox" name="trello_label_ids[]" value="<?= escape((string) $trelloLabel['id']) ?>" <?= lowercase((string) $trelloLabel['name']) === 'möglich' ? 'checked' : '' ?>>
+                                                    <?= escape((string) $trelloLabel['name']) ?>
+                                                </label>
+                                            <?php endforeach; ?>
+                                        </div>
+                                    </fieldset>
+                                    <button type="submit" <?= !$trelloReady || $trelloLists === [] ? 'disabled' : '' ?>>Karte erstellen und zuordnen</button>
+                                </form>
+                            </details>
                         </article>
                     <?php endforeach; ?>
 
