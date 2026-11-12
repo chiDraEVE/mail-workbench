@@ -137,7 +137,13 @@ class EmailJobProcessor:
                         )
                 else:
                     company_id = self._company_id(cursor, candidate.company)
-                    job_id = self._matching_job_id(cursor, candidate, company_id)
+                    normalized_company = " ".join((candidate.company or "").split()).casefold()
+                    if normalized_company in DEDUPLICATION_COMPANY_EXEMPTIONS:
+                        # Recruiters may advertise different client jobs under
+                        # the same company name and title.
+                        job_id = None
+                    else:
+                        job_id = self._matching_job_id(cursor, candidate, company_id)
                     if job_id is None:
                         cursor.execute(
                             """INSERT INTO jobs
@@ -234,3 +240,5 @@ class EmailJobProcessor:
             self.connection.commit()
         finally:
             cursor.close()
+DEDUPLICATION_COMPANY_EXEMPTIONS = {"taskverse", "thryve"}
+
