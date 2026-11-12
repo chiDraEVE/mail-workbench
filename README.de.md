@@ -107,6 +107,8 @@ Die aktuelle lokale PHP-Seite zeigt gespeicherte Jobs an und ermöglicht manuell
 ### Phase 5 – Trello-Integration und optionale Anreicherung
 
 - [x] Listen und Karten des konfigurierten Trello-Boards in der Übersicht anzeigen
+- [x] Anhang-URLs der Trello-Karten mit bekannten Stellenanzeigen-URLs vergleichen
+- [x] Archivierte Listen und Karten standardmäßig ausblenden und optional anzeigen
 - [x] API-Key, Token und Board-ID aus lokaler `.env` lesen und Listen-IDs dynamisch abrufen
 - [ ] Manuell ausgewählte Anzeigen an Trello-Boards übergeben
 - [ ] Optional Stellenbeschreibungen von Plattformseiten abrufen und plattformübergreifend vergleichen

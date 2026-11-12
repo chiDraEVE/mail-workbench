@@ -107,6 +107,8 @@ The current local PHP page reports stored jobs and supports manual corrections. 
 ### Phase 5 – Trello integration and optional enrichment
 
 - [x] Read the configured Trello board's lists and cards in the reporting page
+- [x] Compare Trello card attachment URLs with known job publication URLs
+- [x] Hide archived lists and cards by default, with an option to show them
 - [x] Read the API key, token and board ID from local `.env`; fetch list IDs dynamically
 - [ ] Send manually selected listings to Trello boards
 - [ ] Optionally fetch platform descriptions and compare listings across platforms

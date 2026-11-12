@@ -47,6 +47,7 @@ $databaseConnected = false;
 $pageError = null;
 $jobs = [];
 $publicationsByJob = [];
+$jobsByPublicationUrl = [];
 $totalJobs = 0;
 $pageNumber = filter_input(INPUT_GET, 'page', FILTER_VALIDATE_INT);
 $pageNumber = max(1, $pageNumber === false || $pageNumber === null ? 1 : $pageNumber);
@@ -54,6 +55,7 @@ $platform = $_GET['platform'] ?? '';
 $platform = is_string($platform) ? $platform : '';
 $period = $_GET['period'] ?? 'all';
 $period = is_string($period) && in_array($period, ['all', '1', '3', '6'], true) ? $period : 'all';
+$showArchived = ($_GET['show_archived'] ?? '') === '1';
 $sort = $_GET['sort'] ?? 'recent';
 $sort = is_string($sort) ? $sort : 'recent';
 $sortOrders = [
@@ -197,6 +199,19 @@ if ($missingSettings !== []) {
                 $publicationsByJob[(int) $publication['job_id']][] = $publication;
             }
         }
+
+        $publicationLookup = $connection->query(
+            'SELECT p.job_id, p.url, p.normalized_url, j.title, c.name AS company_name
+             FROM job_publications AS p
+             JOIN jobs AS j ON j.id=p.job_id
+             LEFT JOIN companies AS c ON c.id=j.employer_company_id'
+        );
+        foreach ($publicationLookup->fetchAll() as $knownPublication) {
+            $normalizedPublicationUrl = normalizeTrelloListingUrl($knownPublication['normalized_url'] ?: $knownPublication['url']);
+            if ($normalizedPublicationUrl !== '' && !isset($jobsByPublicationUrl[$normalizedPublicationUrl])) {
+                $jobsByPublicationUrl[$normalizedPublicationUrl] = $knownPublication;
+            }
+        }
     } catch (PDOException $exception) {
         http_response_code(503);
         error_log('Mail Workbench database connection failed: ' . $exception->getMessage());
@@ -212,13 +227,19 @@ function escape(string $value): string
     return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
-function trelloGet(string $path, string $apiKey, string $apiToken, string $fields): array
+function trelloGet(
+    string $path,
+    string $apiKey,
+    string $apiToken,
+    string $fields,
+    array $extraParameters = []
+): array
 {
-    $query = http_build_query([
+    $query = http_build_query(array_merge([
         'key' => $apiKey,
         'token' => $apiToken,
         'fields' => $fields,
-    ]);
+    ], $extraParameters));
     $context = stream_context_create([
         'http' => [
             'method' => 'GET',
@@ -243,6 +264,31 @@ function trelloGet(string $path, string $apiKey, string $apiToken, string $field
     return $data;
 }
 
+function normalizeTrelloListingUrl(string $url): string
+{
+    $parts = parse_url(trim($url));
+    if (!is_array($parts) || empty($parts['host'])) {
+        return '';
+    }
+    $scheme = strtolower($parts['scheme'] ?? 'https');
+    $host = strtolower($parts['host']);
+    $port = $parts['port'] ?? null;
+    if ($port !== null && !(($scheme === 'http' && $port === 80) || ($scheme === 'https' && $port === 443))) {
+        $host .= ':' . $port;
+    }
+    $path = $parts['path'] ?? '/';
+    $query = [];
+    parse_str($parts['query'] ?? '', $query);
+    foreach (array_keys($query) as $key) {
+        if (str_starts_with(strtolower((string) $key), 'utm_')
+            || in_array(strtolower((string) $key), ['gclid', 'dclid', 'fbclid', 'msclkid', 'twclid', 'yclid', 'mc_cid', 'mc_eid', 'ref', 'referrer'], true)) {
+            unset($query[$key]);
+        }
+    }
+    ksort($query, SORT_NATURAL | SORT_FLAG_CASE);
+    return $scheme . '://' . $host . $path . ($query ? '?' . http_build_query($query) : '');
+}
+
 $trelloLists = [];
 $trelloError = null;
 $missingTrelloSettings = [];
@@ -263,17 +309,31 @@ if ($missingTrelloSettings !== []) {
             'boards/' . rawurlencode($trelloBoardId) . '/lists',
             $trelloApiKey,
             $trelloApiToken,
-            'id,name,closed'
+            'id,name,closed',
+            ['filter' => 'all']
         );
         foreach ($trelloLists as &$trelloList) {
             $trelloList['cards'] = trelloGet(
                 'lists/' . rawurlencode((string) ($trelloList['id'] ?? '')) . '/cards',
                 $trelloApiKey,
                 $trelloApiToken,
-                'id,name,desc,url,shortUrl,closed'
+                'id,name,desc,url,shortUrl,closed,idList',
+                ['filter' => 'all', 'attachments' => 'true', 'attachment_fields' => 'name,url']
             );
+            if (!$showArchived) {
+                $trelloList['cards'] = array_values(array_filter(
+                    $trelloList['cards'],
+                    static fn (array $card): bool => empty($card['closed'])
+                ));
+            }
         }
         unset($trelloList);
+        if (!$showArchived) {
+            $trelloLists = array_values(array_filter(
+                $trelloLists,
+                static fn (array $list): bool => empty($list['closed'])
+            ));
+        }
     } catch (RuntimeException $exception) {
         $trelloLists = [];
         $trelloError = $exception->getMessage();
@@ -323,6 +383,15 @@ if ($missingTrelloSettings !== []) {
 
         <section aria-labelledby="trello-heading">
             <h2 id="trello-heading">Trello-Board</h2>
+            <form class="sort-form" method="get">
+                <?php foreach (['page', 'sort', 'platform', 'period'] as $keptParameter): ?>
+                    <?php if (isset($_GET[$keptParameter]) && is_scalar($_GET[$keptParameter])): ?>
+                        <input type="hidden" name="<?= escape($keptParameter) ?>" value="<?= escape((string) $_GET[$keptParameter]) ?>">
+                    <?php endif; ?>
+                <?php endforeach; ?>
+                <label><input type="checkbox" name="show_archived" value="1" <?= $showArchived ? 'checked' : '' ?>> Archivierte Listen und Karten anzeigen</label>
+                <button type="submit">Trello-Ansicht aktualisieren</button>
+            </form>
             <?php if ($trelloError !== null): ?>
                 <p class="status" role="status"><?= escape($trelloError) ?></p>
             <?php elseif ($trelloLists === []): ?>
@@ -330,7 +399,7 @@ if ($missingTrelloSettings !== []) {
             <?php else: ?>
                 <?php foreach ($trelloLists as $trelloList): ?>
                     <details class="trello-list">
-                        <summary><?= escape((string) ($trelloList['name'] ?? 'Liste')) ?> · <?= count($trelloList['cards'] ?? []) ?> Karten</summary>
+                        <summary><?= escape((string) ($trelloList['name'] ?? 'Liste')) ?><?= !empty($trelloList['closed']) ? ' (archiviert)' : '' ?> · <?= count($trelloList['cards'] ?? []) ?> Karten</summary>
                         <?php if (($trelloList['cards'] ?? []) === []): ?>
                             <p>Keine Karten in dieser Liste.</p>
                         <?php else: ?>
@@ -353,6 +422,36 @@ if ($missingTrelloSettings !== []) {
                                     <?php if (!empty($trelloCard['desc'])): ?>
                                         <div class="trello-card-desc"><?= escape((string) $trelloCard['desc']) ?></div>
                                     <?php endif; ?>
+                                    <?php if (!empty($trelloCard['closed'])): ?>
+                                        <div class="publication-meta">Archiviert</div>
+                                    <?php endif; ?>
+                                    <?php foreach ($trelloCard['attachments'] ?? [] as $attachment): ?>
+                                        <?php
+                                        $attachmentUrl = (string) ($attachment['url'] ?? '');
+                                        $attachmentParts = parse_url($attachmentUrl);
+                                        $safeAttachmentUrl = is_array($attachmentParts)
+                                            && in_array(strtolower($attachmentParts['scheme'] ?? ''), ['http', 'https'], true);
+                                        $normalizedAttachmentUrl = normalizeTrelloListingUrl($attachmentUrl);
+                                        $matchedJob = $normalizedAttachmentUrl !== ''
+                                            ? ($jobsByPublicationUrl[$normalizedAttachmentUrl] ?? null)
+                                            : null;
+                                        ?>
+                                        <?php if ($safeAttachmentUrl): ?>
+                                            <div class="publication-meta">
+                                                Anhang:
+                                                <a href="<?= escape($attachmentUrl) ?>" target="_blank" rel="noopener noreferrer">
+                                                    <?= escape((string) ($attachment['name'] ?? $attachmentUrl)) ?>
+                                                </a>
+                                                <?php if ($matchedJob): ?>
+                                                    · DB-Job #<?= (int) $matchedJob['job_id'] ?>:
+                                                    <?= escape((string) $matchedJob['title']) ?>
+                                                    <?php if ($matchedJob['company_name']): ?> (<?= escape((string) $matchedJob['company_name']) ?>)<?php endif; ?>
+                                                <?php else: ?>
+                                                    · Kein URL-Treffer in der Job-Datenbank
+                                                <?php endif; ?>
+                                            </div>
+                                        <?php endif; ?>
+                                    <?php endforeach; ?>
                                 </article>
                             <?php endforeach; ?>
                         <?php endif; ?>
