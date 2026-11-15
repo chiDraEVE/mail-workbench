@@ -108,9 +108,9 @@ open list. Several database jobs may be associated with the same Trello card.
 When associating a job with an existing card, its publication URLs are compared
 with the card's attachment URLs after normalization. Missing URLs are attached;
 existing attachments are left in place for manual review and cleanup.
-When creating a card, the job title is used as its name, available company,
-location and work mode are copied into its description, and publication URLs
-are added as attachments. All labels, including `möglich`, are optional and
+When creating a card, the job title is used as its name, its description is left
+empty for manual entry, and publication URLs are added as attachments. All
+labels, including `möglich`, are optional and
 unselected by default. The card is created directly in the selected
 list, so a Butler rule triggered by adding a card to `Stellenanzeige` should
 still run. The selected label is sent explicitly as well, so the API workflow

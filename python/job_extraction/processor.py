@@ -240,5 +240,18 @@ class EmailJobProcessor:
             self.connection.commit()
         finally:
             cursor.close()
-DEDUPLICATION_COMPANY_EXEMPTIONS = {"taskverse", "thryve"}
+DEDUPLICATION_COMPANY_EXEMPTIONS = {
+    "taskverse",
+    "thryve",
+    "versterling ag",
+    "akkodis",
+    "workwise",
+    "dis ag",
+    "amadeus fire",
+    "advergy",
+    "haystack",
+    "computer futures",
+    "instaffo",
+    "agilegrid solutions"
+}
 
