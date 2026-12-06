@@ -6,7 +6,7 @@ import re
 from abc import ABC, abstractmethod
 from email.utils import parseaddr
 from typing import Iterable
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
@@ -97,10 +97,27 @@ class JobExtractor(ABC):
 
     def extract(self, email: EmailRecord) -> list[JobCandidate]:
         html = email.html_body or ""
-        if not html:
+        if not html and email.text_body:
+            # Some alert templates are plain text or their HTML part was
+            # stripped by the mail client. Turn bare URLs into links so the
+            # same portal rules can inspect them.
+            soup = BeautifulSoup("<html><body></body></html>", "html.parser")
+            body = soup.body
+            for line in email.text_body.splitlines():
+                for match in re.finditer(r"https?://[^\s<>]+", line):
+                    raw_url = match.group(0).rstrip(".,);]>")
+                    anchor = soup.new_tag("a", href=raw_url)
+                    anchor.string = _clean_text(line) or raw_url
+                    body.append(anchor)
+        elif html:
+            soup = BeautifulSoup(html, "html.parser")
+        else:
             return []
-        soup = BeautifulSoup(html, "html.parser")
-        candidates = self.extract_from_soup(soup, email)
+        candidates = list(self.extract_from_soup(soup, email))
+        if not candidates and not isinstance(self, GenericPortalExtractor):
+            # Portal templates change frequently. Preserve the specialized
+            # parser when it succeeds, then try conservative job-link rules.
+            candidates = list(GenericPortalExtractor().extract_from_soup(soup, email))
         return _unique_candidates(candidates)
 
     @abstractmethod
@@ -332,6 +349,52 @@ class WorkwiseExtractor(JobExtractor):
                 yield _candidate(anchor, self.platform, company=company, location=location)
 
 
+class GenericPortalExtractor(JobExtractor):
+    """Conservative fallback for allowlisted senders without a custom parser.
+
+    It only accepts links whose path looks like a job detail page. This keeps
+    account, unsubscribe, and general navigation links out of the result while
+    allowing newly encountered portals to appear without a new sender class.
+    """
+
+    platform = "unknown"
+    _JOB_PATH = re.compile(
+        r"(?:^|/)(?:job|jobs|stellenangebot|stellenangebote|stellen|position|vacancy|vacancies|career|careers)(?:/|$|[-_])|(?:^|/)clk/dl(?:/|$)|(?:^|/)pagead/",
+        re.IGNORECASE,
+    )
+
+    def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        for anchor in soup.find_all("a", href=True):
+            href = str(anchor.get("href", ""))
+            parsed = urlsplit(href)
+            path = unquote(parsed.path)
+            target = href
+            if not self._JOB_PATH.search(path):
+                # Common redirect links carry the destination in a query
+                # parameter; inspect only explicit URL-valued parameters.
+                query = parse_qs(parsed.query)
+                destination = next(
+                    (value[0] for key, value in query.items()
+                     if key.lower() in {"url", "u", "redirect", "redirect_url", "dest", "destination"} and value),
+                    None,
+                )
+                if not destination or not self._JOB_PATH.search(unquote(urlsplit(destination).path)):
+                    continue
+                target = destination
+                parsed = urlsplit(target)
+                if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+                    continue
+            host = (parsed.hostname or "").lower()
+            if host.startswith("www."):
+                host = host[4:]
+            if not host:
+                continue
+            company, location = _company_and_location_after_title(anchor)
+            target_anchor = soup.new_tag("a", href=target)
+            target_anchor.string = anchor.get_text(" ", strip=True)
+            yield _candidate(target_anchor, host, company=company, location=location)
+
+
 _EXTRACTORS: tuple[tuple[str, JobExtractor], ...] = (
     ("arbeitsagentur.de", ArbeitsagenturExtractor()),
     ("indeed.com", IndeedExtractor()),
@@ -345,7 +408,7 @@ _EXTRACTORS: tuple[tuple[str, JobExtractor], ...] = (
 
 
 def extractor_for_sender(sender: str | None) -> JobExtractor | None:
-    """Select an extractor using the actual sender address stored on the email."""
+    """Select a portal parser, with a generic fallback for allowlisted senders."""
     address = parseaddr(sender or "")[1].lower()
     if "@" not in address:
         return None
@@ -353,4 +416,7 @@ def extractor_for_sender(sender: str | None) -> JobExtractor | None:
     for supported_domain, extractor in _EXTRACTORS:
         if domain == supported_domain or domain.endswith("." + supported_domain):
             return extractor
-    return None
+    # Import filtering is controlled separately by JOB_SENDER_ALLOWLIST. Once
+    # a sender has been allowlisted, let job-shaped links surface even if this
+    # portal has not received a dedicated parser yet.
+    return GenericPortalExtractor()

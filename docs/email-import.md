@@ -46,12 +46,21 @@ zu einem Extractor erfolgt anhand der Absenderdomain. Die persönliche
 ## Stellenanzeigen extrahieren
 
 Nach dem E-Mail-Import verarbeitet der CLI-Lauf neue Nachrichten mit einem
-passenden portal-spezifischen Extractor. Die erste Version unterstützt
+passenden portal-spezifischen Extractor. Spezielle Regeln gibt es für
 Arbeitsagentur, Indeed, LinkedIn, XING, Stepstone, Instaffo, Stellenanzeigen.de
-und Workwise. Sie speichert erkannte Stellen als `jobs` und `job_publications`
-und verknüpft sie über `email_observations` mit der Ursprungs-E-Mail. Titel und
-Link sind die Mindestfelder. Der Indeed-Extractor übernimmt zusätzlich Firma,
+und Workwise. Wenn ein Layout nicht erkannt wird oder ein zugelassener Absender
+zu einem noch nicht speziell unterstützten Portal gehört, sucht eine
+allgemeine Rückfallregel nach Links mit Stellenpfad und speichert den Host als
+Portalnamen. Reine Text-E-Mails werden ebenfalls nach URLs durchsucht. Die
+Rückfallregel kann Titel und Link liefern, aber keine verlässlichen Firmen- und
+Ortsangaben garantieren. Erkannte Stellen werden als `jobs` und
+`job_publications` gespeichert und über `email_observations` mit der
+Ursprungs-E-Mail verknüpft. Der Indeed-Extractor übernimmt zusätzlich Firma,
 Ort und Beschreibung; weitere Metadaten können pro Portal ergänzt werden.
+
+Neue Portale müssen weiterhin mit ihrer exakten Absenderadresse in
+`JOB_SENDER_ALLOWLIST` stehen. Andernfalls werden ihre Nachrichten bereits beim
+Import herausgefiltert und erreichen keinen Extractor.
 
 `email_processing.processing_status` wechselt danach auf `processed`, `no_jobs`,
 `unsupported` oder `error`. Für die Wiedererkennung wird eine normalisierte URL

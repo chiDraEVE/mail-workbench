@@ -42,13 +42,21 @@ separate in `.env`.
 ## Job extraction
 
 After email import, the CLI processes new messages with a portal-specific
-extractor when one is available. The initial version supports the German
-Federal Employment Agency, Indeed, LinkedIn, XING, Stepstone, Instaffo,
-Stellenanzeigen.de, and Workwise. It stores recognized listings in `jobs` and
-`job_publications` and links them to their source email through
-`email_observations`. Title and URL are the minimum fields. The Indeed
-extractor also stores company, location, and description; additional metadata
-can be added per portal.
+extractor when one is available. Dedicated rules handle the German Federal
+Employment Agency, Indeed, LinkedIn, XING, Stepstone, Instaffo,
+Stellenanzeigen.de, and Workwise. If a layout is not recognized, or an
+allowlisted sender belongs to a portal without a dedicated parser, a general
+fallback looks for links with job-like paths and stores the host as the portal
+name. Plain-text emails are also scanned for URLs. The fallback can provide a
+title and URL, but cannot guarantee reliable company or location details.
+Recognized listings are stored in `jobs` and `job_publications` and linked to
+their source email through `email_observations`. The Indeed extractor also
+stores company, location, and description; additional metadata can be added
+per portal.
+
+New portals still need their exact sender addresses in
+`JOB_SENDER_ALLOWLIST`. Otherwise their messages are filtered during import
+before any extractor can process them.
 
 `email_processing.processing_status` is then set to `processed`, `no_jobs`,
 `unsupported`, or `error`. A normalized URL is stored in

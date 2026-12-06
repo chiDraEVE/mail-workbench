@@ -754,6 +754,7 @@ function normalizeTrelloListingUrl(string $url): string
         <?php endif; ?>
 
         <nav aria-label="Projektdokumentation">
+            <a href="report.php">Bewerbungsreport</a>
             <a href="README.de.md">README (Deutsch)</a>
             <a href="README.md">README (English)</a>
             <a href="docs/database.de.md">Datenbank einrichten</a>
