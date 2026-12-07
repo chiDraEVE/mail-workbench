@@ -38,6 +38,17 @@ def _clean_text(value: str | None) -> str | None:
     return value
 
 
+def _compact_line(value: str) -> str:
+    """Repair doubled spacing left by wrapped plain-text email lines."""
+    value = re.sub(r"(?<=\w) {2,}(?=\w)", "", value)
+    return _clean_text(value) or ""
+
+
+def _compact_url(value: str) -> str:
+    """Remove visual whitespace inserted inside wrapped URLs."""
+    return re.sub(r"\s+", "", value)
+
+
 def _valid_anchor(anchor: Tag, allow_generic: bool = False) -> tuple[str, str] | None:
     """Return a usable absolute URL and label for an HTML anchor."""
     href = _clean_text(str(anchor.get("href", "")))
@@ -139,9 +150,47 @@ def _unique_candidates(candidates: Iterable[JobCandidate | None]) -> list[JobCan
 
 
 class ArbeitsagenturExtractor(JobExtractor):
+    """Extract job cards from Bundesagentur für Arbeit alerts."""
+
     platform = "arbeitsagentur"
 
+    def extract(self, email: EmailRecord) -> list[JobCandidate]:
+        """Use structured HTML first, then recover cards from alert text."""
+        candidates = _unique_candidates(self._extract_from_text(email)) if email.text_body else []
+        return candidates or super().extract(email)
+
+    def _extract_from_text(self, email: EmailRecord) -> Iterable[JobCandidate | None]:
+        text = email.text_body or ""
+        soup = BeautifulSoup("<html><body></body></html>", "html.parser")
+        previous_end = 0
+        for match in re.finditer(r"https?://www\.arbeitsagentur\.de/jobsuche/jobdetail/[^\s<>]+", text):
+            lines = [_compact_line(line) for line in text[previous_end:match.start()].splitlines()]
+            previous_end = match.end()
+            lines = [line for line in lines if line]
+            location_index = next(
+                (index for index in range(len(lines) - 1, -1, -1)
+                 if re.search(r"\(\d+\s*km\)", lines[index], re.IGNORECASE)),
+                None,
+            )
+            if location_index is None or location_index < 2:
+                continue
+            title, company = lines[location_index - 2:location_index]
+            location = re.sub(r"\s*\(\d+\s*km\).*", "", lines[location_index]).strip()
+            following = lines[location_index + 1:]
+            employment_type = next(
+                (line for line in following if re.search(r"\b(vollzeit|teilzeit)\b", line, re.IGNORECASE)),
+                None,
+            )
+            work_mode = "Remote" if any("homeoffice" in line.casefold() for line in following) else None
+            anchor = soup.new_tag("a", href=_compact_url(match.group(0)))
+            anchor.string = title
+            yield _candidate(
+                anchor, self.platform, title=title, company=company,
+                location=location, employment_type=employment_type, work_mode=work_mode,
+            )
+
     def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        """Read job titles and nearby company/location lines."""
         for heading in soup.find_all(["h2", "h3"]):
             anchor = heading.find("a", href=True)
             if anchor:
@@ -151,9 +200,46 @@ class ArbeitsagenturExtractor(JobExtractor):
 
 
 class IndeedExtractor(JobExtractor):
+    """Extract listing cards from Indeed job alert messages."""
+
     platform = "indeed"
 
+    def extract(self, email: EmailRecord) -> list[JobCandidate]:
+        """Use Indeed's HTML cards or recover title/company pairs from text."""
+        candidates = super().extract(email)
+        if candidates and not candidates[0].title.startswith(("http://", "https://")):
+            return candidates
+        if not email.text_body:
+            return candidates
+        text_candidates = _unique_candidates(self._extract_from_text(email)) if email.text_body else []
+        return text_candidates or super().extract(email)
+
+    def _extract_from_text(self, email: EmailRecord) -> Iterable[JobCandidate | None]:
+        text = email.text_body or ""
+        soup = BeautifulSoup("<html><body></body></html>", "html.parser")
+        previous_end = 0
+        for match in re.finditer(r"https?://[^\s<>]*indeed\.com/uie/clk/dl[^\s<>]*", text):
+            lines = [_compact_line(line) for line in text[previous_end:match.start()].splitlines()]
+            previous_end = match.end()
+            lines = [line for line in lines if line]
+            company_index = next(
+                (index for index in range(len(lines) - 1, -1, -1)
+                 if re.search(r"\s+-\s+", lines[index])),
+                None,
+            )
+            if company_index is None or company_index == 0:
+                continue
+            title = lines[company_index - 1]
+            company, location = re.split(r"\s+-\s+", lines[company_index], maxsplit=1)
+            anchor = soup.new_tag("a", href=_compact_url(match.group(0)))
+            anchor.string = title
+            yield _candidate(
+                anchor, self.platform, title=title, company=company,
+                location=location,
+            )
+
     def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        """Read Indeed card links and their company and location fields."""
         anchors = list(soup.select("td.j-e a[href]"))
         if not anchors:
             for anchor in soup.find_all("a", href=True):
@@ -180,9 +266,54 @@ class IndeedExtractor(JobExtractor):
 
 
 class LinkedInExtractor(JobExtractor):
+    """Extract LinkedIn job alerts, including text-only card fallbacks."""
+
     platform = "linkedin"
 
+    def extract(self, email: EmailRecord) -> list[JobCandidate]:
+        """Prefer the HTML template and recover cards from plain text if needed."""
+        candidates = super().extract(email)
+        if candidates or not email.text_body:
+            return candidates
+        return _unique_candidates(self._extract_from_text(email))
+
+    def _extract_from_text(self, email: EmailRecord) -> Iterable[JobCandidate | None]:
+        """Recover LinkedIn alert cards when their HTML layout is unreadable."""
+        text = email.text_body or ""
+        urls = list(re.finditer(r"https?://www\.linkedin\.com/(?:comm/)?jobs/view/[^\s<>]+", text))
+        soup = BeautifulSoup("<html><body></body></html>", "html.parser")
+        previous_url_end = 0
+        for match in urls:
+            lines = [
+                _clean_text(line) for line in text[previous_url_end:match.start()].splitlines()
+            ]
+            previous_url_end = match.end()
+            details = [
+                line for line in lines if line
+                and not re.search(
+                    r"(?:aktiv auf personalsuche|jobangebot ansehen|gehalt von|deine jobbenachrichtigung)",
+                    line, re.IGNORECASE,
+                )
+            ]
+            if len(details) < 3:
+                continue
+            title, company, location = details[-3:]
+            work_mode = None
+            mode_match = re.search(
+                rf"{re.escape(company)}\s*[·|•]\s*{re.escape(location)}\s*\((hybrid|remote|on-site|onsite|vor ort)\)",
+                email.html_body or "", re.IGNORECASE,
+            )
+            if mode_match:
+                work_mode = _linkedin_work_mode(mode_match.group(1))
+            anchor = soup.new_tag("a", href=match.group(0).rstrip(".,);"))
+            anchor.string = title
+            yield _candidate(
+                anchor, self.platform, title=title, company=company,
+                location=location, work_mode=work_mode,
+            )
+
     def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        """Read job links and company, location, and work-mode details."""
         anchors = list(soup.select("a.font-bold[href]"))
         if not anchors:
             for anchor in soup.find_all("a", href=True):
@@ -190,9 +321,10 @@ class LinkedInExtractor(JobExtractor):
                 if "/jobs/view/" in path or "/comm/jobs/view/" in path:
                     anchors.append(anchor)
         for anchor in anchors:
-            company, location = _company_and_location_after_title(anchor)
+            company, location, work_mode = _linkedin_company_location_mode(anchor)
             yield _candidate(
                 anchor, self.platform, company=company, location=location,
+                work_mode=work_mode,
             )
 
 
@@ -257,10 +389,81 @@ def _company_and_location_after_title(anchor: Tag, title: str | None = None) -> 
     return company_only, None
 
 
+def _linkedin_company_location_mode(anchor: Tag) -> tuple[str | None, str | None, str | None]:
+    """Read LinkedIn's title, company, location and work mode detail lines."""
+    title_tokens = re.findall(r"[\w]+", anchor.get_text(" ", strip=True).casefold())
+    if not title_tokens:
+        return None, None, None
+    for container in anchor.parents:
+        if container.name in {"body", "html", "[document]"}:
+            break
+        lines = [" ".join(line.split()) for line in container.get_text("\n", strip=True).splitlines() if line.strip()]
+        for start in range(len(lines)):
+            collected: list[str] = []
+            end_match = None
+            for end in range(start, min(start + 8, len(lines))):
+                collected.extend(re.findall(r"[\w]+", lines[end].casefold()))
+                if collected == title_tokens:
+                    end_match = end
+                    break
+                if len(collected) >= len(title_tokens) or collected != title_tokens[:len(collected)]:
+                    break
+            if end_match is None:
+                continue
+            details = [line.strip(" ·|•") for line in lines[end_match + 1:]]
+            details = [
+                line for line in details
+                if line
+                and line.casefold() not in _LINKEDIN_DETAIL_LABELS | _GENERIC_LINK_LABELS
+                and not re.search(r"\baktiv auf personalsuche\b", line, re.IGNORECASE)
+            ]
+            if not details:
+                continue
+            company = details[0]
+            location = None
+            work_mode = None
+            # LinkedIn can flatten company, location and work mode into one
+            # visual row, for example "Instaffo · Mannheim (Hybrid)".
+            first_parts = re.split(r"\s*[·|•]\s*", company, maxsplit=1)
+            if len(first_parts) == 2 and _linkedin_work_mode(first_parts[1]):
+                company, combined_location = first_parts
+                work_mode = _linkedin_work_mode(combined_location)
+                location = re.sub(
+                    r"\s*[,(]?\s*(?:hybrid|remote|on-site|onsite|vor ort)\s*\)?\s*$",
+                    "", combined_location, flags=re.IGNORECASE,
+                ).strip()
+            for line in details[1:]:
+                mode = _linkedin_work_mode(line)
+                if mode:
+                    work_mode = mode
+                    parsed_location = re.sub(
+                        r"\s*[·|•,]\s*(?:hybrid|remote|on-site|onsite|vor ort)\b.*$",
+                        "", line, flags=re.IGNORECASE,
+                    ).strip()
+                    if not location and parsed_location:
+                        location = parsed_location
+                elif location is None:
+                    location = line
+            return company[:255], location[:255] if location else None, work_mode
+    return None, None, None
+
+
+def _linkedin_work_mode(value: str) -> str | None:
+    """Normalize LinkedIn's remote, hybrid, and on-site labels."""
+    normalized = value.casefold()
+    for label, canonical in (("hybrid", "Hybrid"), ("remote", "Remote"), ("vor ort", "On-site"), ("on-site", "On-site"), ("onsite", "On-site")):
+        if re.search(rf"\b{re.escape(label)}\b", normalized):
+            return canonical
+    return None
+
+
 class XingExtractor(JobExtractor):
+    """Extract job recommendations from XING alert emails."""
+
     platform = "xing"
 
     def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        """Read XING job links and nearby company and location text."""
         anchors: list[Tag] = []
         for title in soup.select("span.DarkmodePetrolLink"):
             anchor = title.find_parent("a", href=True)
@@ -280,9 +483,12 @@ class XingExtractor(JobExtractor):
 
 
 class StepstoneExtractor(JobExtractor):
+    """Extract the featured job from Stepstone recommendation emails."""
+
     platform = "stepstone"
 
     def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        """Use the subject or heading as title and locate its application link."""
         title = _clean_text(email.subject)
         if not title or title.casefold() in {"stepstone", "job alert", "job recommendation"}:
             title = None
@@ -316,7 +522,49 @@ class InstaffoExtractor(JobExtractor):
 
     platform = "instaffo"
 
+    def extract(self, email: EmailRecord) -> list[JobCandidate]:
+        """Extract titled job suggestions without treating logo links as jobs."""
+        if not email.text_body:
+            return super().extract(email)
+        return _unique_candidates(self._extract_from_text(email))
+
+    def _extract_from_text(self, email: EmailRecord) -> Iterable[JobCandidate | None]:
+        text = email.text_body or ""
+        soup = BeautifulSoup("<html><body></body></html>", "html.parser")
+        titles = [
+            match for match in re.finditer(
+                r"\[([^\]]+)\]\((https://app\.instaffo\.com/candidate/job/[^)]+)\)", text
+            )
+            if _clean_text(match.group(1))
+            and _clean_text(match.group(1)).casefold() not in {"logo", "ort", "gehalt", "jetzt bewerben"}
+        ]
+        for index, match in enumerate(titles):
+            title = _clean_text(match.group(1))
+            end = titles[index + 1].start() if index + 1 < len(titles) else len(text)
+            details = text[match.end():end]
+            company_match = re.search(r"\[Logo\]\([^)]*\)\s*([^\[]+?)\s*\[Gehalt\]", details, re.IGNORECASE)
+            location_match = re.search(r"\[Ort\]\([^)]*\)\s*([^\n\[]+)", details, re.IGNORECASE)
+            company = _clean_text(company_match.group(1)) if company_match else None
+            location = work_mode = None
+            if location_match:
+                location_text = _clean_text(location_match.group(1)) or ""
+                location, _, mode_text = location_text.partition("|")
+                location = _clean_text(location)
+                if "hybrid" in mode_text.casefold():
+                    work_mode = "Hybrid"
+                elif "on-site" in mode_text.casefold() or "vor ort" in mode_text.casefold():
+                    work_mode = "On-site"
+                elif "remote" in mode_text.casefold():
+                    work_mode = "Remote"
+            anchor = soup.new_tag("a", href=_compact_url(match.group(2)))
+            anchor.string = title
+            yield _candidate(
+                anchor, self.platform, title=title, company=company,
+                location=location, work_mode=work_mode,
+            )
+
     def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        """Keep public job URLs and omit candidate-only conversation links."""
         for anchor in soup.find_all("a", href=True):
             decoded = unquote(str(anchor.get("href", ""))).lower()
             path = urlsplit(str(anchor.get("href", ""))).path.lower()
@@ -328,9 +576,12 @@ class InstaffoExtractor(JobExtractor):
 
 
 class StellenanzeigenExtractor(JobExtractor):
+    """Extract job links from Stellenanzeigen.de alert emails."""
+
     platform = "stellenanzeigen.de"
 
     def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        """Select links whose paths identify job or vacancy pages."""
         for anchor in soup.find_all("a", href=True):
             path = urlsplit(str(anchor.get("href", ""))).path.lower()
             if re.search(r"/(?:job|jobs|stellenangebot|stellenangebote)/", path):
@@ -339,14 +590,51 @@ class StellenanzeigenExtractor(JobExtractor):
 
 
 class WorkwiseExtractor(JobExtractor):
+    """Extract Workwise recommendation cards and their visible fields."""
+
     platform = "workwise"
 
     def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        """Read card title, company, location, and remote-work label."""
+        cards = soup.select("a.enquiry-card[href]")
+        for anchor in cards:
+            title_node = anchor.find(["h2", "h3"])
+            title = title_node.get_text(" ", strip=True) if title_node else None
+            company_node = anchor.select_one(".company-info")
+            company = company_node.get_text(" ", strip=True) if company_node else None
+            tags = [node.get_text(" ", strip=True) for node in anchor.select(".enquiry-chips .tag")]
+            location = tags[0] if tags else None
+            work_mode = next(
+                ("Remote" if re.search(r"\bremote\b", tag, re.IGNORECASE) else "Hybrid"
+                 if re.search(r"\bhybrid\b|homeoffice", tag, re.IGNORECASE) else "On-site"
+                 for tag in tags[1:] if re.search(r"\bremote\b|\bhybrid\b|homeoffice|vor ort", tag, re.IGNORECASE)),
+                None,
+            )
+            yield _candidate(
+                anchor, self.platform, title=title, company=company,
+                location=location, work_mode=work_mode,
+            )
+        if cards:
+            return
         for anchor in soup.find_all("a", href=True):
             path = urlsplit(str(anchor.get("href", ""))).path.lower()
             if re.search(r"/(?:jobs?|stellenangebote?)/", path):
                 company, location = _company_and_location_after_title(anchor)
                 yield _candidate(anchor, self.platform, company=company, location=location)
+
+
+class KimetaExtractor(JobExtractor):
+    """Extract job listings from Kimeta alerts."""
+
+    platform = "kimeta"
+
+    def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
+        """Read Kimeta job links and employer names from their result tables."""
+        for anchor in soup.select('a[href*="/job?id="]'):
+            card = anchor.find_parent("table", class_="mobileStellenanzeigenWidth")
+            company_node = card.select_one("span.text[style*='font-weight: bold']") if card else None
+            company = company_node.get_text(" ", strip=True) if company_node else None
+            yield _candidate(anchor, self.platform, company=company)
 
 
 class GenericPortalExtractor(JobExtractor):
@@ -404,6 +692,7 @@ _EXTRACTORS: tuple[tuple[str, JobExtractor], ...] = (
     ("instaffo.com", InstaffoExtractor()),
     ("stellenanzeigen.de", StellenanzeigenExtractor()),
     ("workwise.io", WorkwiseExtractor()),
+    ("kimeta.de", KimetaExtractor()),
 )
 
 

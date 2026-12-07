@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import quopri
+import re
 from datetime import timezone
 from email import policy
 from email.parser import BytesParser
@@ -32,8 +34,31 @@ def _body_parts(message) -> tuple[str | None, str | None]:
             charset = part.get_content_charset() or "utf-8"
             content = payload.decode(charset, errors="replace")
         if isinstance(content, str):
+            if "=3D" in content:
+                # Some Thunderbird-exported parts claim 7bit while retaining
+                # quoted-printable escapes in the HTML payload.
+                content = quopri.decodestring(content.encode("utf-8")).decode(
+                    part.get_content_charset() or "utf-8", errors="replace"
+                )
             (text_parts if content_type == "text/plain" else html_parts).append(content)
     return "\n".join(text_parts) or None, "\n".join(html_parts) or None
+
+
+def _repair_unfolded_header_lines(raw: bytes) -> bytes:
+    """Fold malformed bare header continuations before MIME parsing."""
+    repaired: list[bytes] = []
+    in_headers = True
+    for line in raw.splitlines(keepends=True):
+        if in_headers and line.strip(b"\r\n") == b"":
+            in_headers = False
+        elif in_headers and not line[:1].isspace() and b":" not in line:
+            line = b" " + line
+        repaired.append(line)
+    # A few exported multipart messages have indentation before MIME boundary
+    # markers, which makes the stdlib parser treat the complete body as text.
+    normalized = re.sub(rb"(?m)^boundary=", b" boundary=", b"".join(repaired))
+    normalized = re.sub(rb"(?m)^[ \t]+(?=--)", b"", normalized)
+    return normalized
 
 
 def parse_message(raw: bytes) -> EmailRecord:
@@ -47,6 +72,20 @@ def parse_message(raw: bytes) -> EmailRecord:
     :returns: A normalized :class:`EmailRecord`.
     """
     message = BytesParser(policy=policy.default).parsebytes(raw)
+    sender_addresses = getaddresses(message.get_all("From", []))
+    if not any(address for _, address in sender_addresses):
+        # Thunderbird messages can contain malformed ARC wrapping before the
+        # ordinary headers, and some subjects have bare continuation lines.
+        # Retry from Date/From and fold bare header continuations first.
+        from_match = re.search(rb"(?m)^From:\s*", raw)
+        date_match = re.search(rb"(?m)^Date:\s*", raw)
+        if from_match and date_match:
+            header_start = min(from_match.start(), date_match.start())
+            recovered_raw = _repair_unfolded_header_lines(raw[header_start:])
+            recovered = BytesParser(policy=policy.default).parsebytes(recovered_raw)
+            recovered_senders = getaddresses(recovered.get_all("From", []))
+            if any(address for _, address in recovered_senders):
+                message = recovered
     sender_addresses = getaddresses(message.get_all("From", []))
     sender = next((address for _, address in sender_addresses if address), None)
     recipient_headers = sum(

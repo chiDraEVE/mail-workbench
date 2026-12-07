@@ -29,6 +29,11 @@ reports/
 !database/migrations/
 !database/migrations/*.sql
 
+# test fixtures with real data
+tests/fixtures/
+!tests/fixtures/sample_*.html
+!tests/fixtures/thunderbird_sample.mbox
+
 # OS
 .DS_Store
 Thumbs.db
