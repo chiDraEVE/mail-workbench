@@ -84,6 +84,7 @@ class OriginalPlatformFixtureTests(unittest.TestCase):
             "kimeta.de_Job-Alert.html": {
                 "title": "Erfahrener Web und Cloud Entwickler (Fullstack) (m/w/d)",
                 "company": "PHOENIX Pharmahandel GmbH & Co KG",
+                "location": "71636 Ludwigsburg 90766 Fürth 68199 Mannheim 93053 Regensburg"
             },
         }
         for filename, expected in cases.items():

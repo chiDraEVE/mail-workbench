@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 _TRACKING_PARAMETERS = {
     "gclid", "dclid", "fbclid", "msclkid", "twclid", "yclid",
-    "mc_cid", "mc_eid", "ref", "referrer",
+    "mc_cid", "mc_eid", "ref", "referrer", "rltr",
 }
 _PERCENT_ESCAPE = re.compile(r"%([0-9a-fA-F]{2})")
 _EXTERNAL_ID_KEYS = {
@@ -18,6 +18,11 @@ _EXTERNAL_ID_KEYS = {
 _UNRESERVED = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 )
+
+
+def _host_is(host: str, domain: str) -> bool:
+    """Match a domain itself or one of its real subdomains."""
+    return host == domain or host.endswith("." + domain)
 
 
 def _normalize_percent_escapes(value: str) -> str:
@@ -54,25 +59,71 @@ def normalize_job_url(url: str) -> str:
         hostname = f"{hostname}:{port}"
 
     path = _normalize_percent_escapes(parts.path)
+    host = hostname.rsplit(":", 1)[0].removeprefix("www.")
     query_items = [
         (key, value)
         for key, value in parse_qsl(parts.query, keep_blank_values=True)
         if not key.lower().startswith("utm_")
         and key.lower() not in _TRACKING_PARAMETERS
     ]
+    if _host_is(host, "linkedin.com") and re.search(r"/(?:comm/)?jobs/view/[^/]+/?$", path):
+        path = path.rstrip("/")
+        query_items = []
+    elif _host_is(host, "arbeitsagentur.de") and re.search(r"/jobsuche/jobdetail/[^/]+/?$", path):
+        path = path.rstrip("/")
+        query_items = []
+    elif _host_is(host, "xing.com") and re.search(r"/m/[^/]+/?$", path):
+        path = path.rstrip("/")
+        query_items = []
+    elif _host_is(host, "indeed.com"):
+        jk = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+              if key.casefold() == "jk" and value]
+        if jk:
+            query_items = jk
+    elif _host_is(host, "kimeta.de") or _host_is(host, "workwise.io"):
+        listing_id = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+                      if key.casefold() == "id" and value]
+        if listing_id:
+            query_items = listing_id
     query_items.sort(key=lambda item: (item[0].casefold(), item[1]))
     query = urlencode(query_items, doseq=True)
     return urlunsplit((scheme, hostname, path, query, ""))
 
 
 def external_job_id(url: str) -> str | None:
-    """Derive a likely platform listing ID from a URL.
-
-    Prefer known query parameters (including Indeed's ``jk``); when none is
-    present, use the last non-empty path segment.
-    """
+    """Extract a platform listing ID from its stable URL component."""
     try:
         parts = urlsplit(url.strip())
+        host = (parts.hostname or "").lower().removeprefix("www.")
+        path = unquote(parts.path)
+
+        if _host_is(host, "linkedin.com"):
+            match = re.search(r"/(?:comm/)?jobs/view/([^/]+)/?$", path)
+            if match:
+                return match.group(1)[:255]
+        elif _host_is(host, "arbeitsagentur.de"):
+            match = re.search(r"/jobsuche/jobdetail/([^/]+)/?$", path)
+            if match:
+                return match.group(1)[:255]
+        elif _host_is(host, "xing.com"):
+            match = re.search(r"/m/([^/]+)/?$", path)
+            if match:
+                return match.group(1)[:255]
+        elif _host_is(host, "indeed.com"):
+            for key, value in parse_qsl(parts.query, keep_blank_values=True):
+                if key.casefold() == "jk" and value.strip():
+                    return unquote(value).strip()[:255]
+            return None
+        elif _host_is(host, "kimeta.de") or _host_is(host, "workwise.io"):
+            for key, value in parse_qsl(parts.query, keep_blank_values=True):
+                if key.casefold() == "id" and value.strip():
+                    return unquote(value).strip()[:255]
+            return None
+        elif _host_is(host, "stepstone.de"):
+            # The numeric ID is embedded in a composed path and cannot
+            # reconstruct the usable listing URL on its own.
+            return None
+
         for key, value in parse_qsl(parts.query, keep_blank_values=True):
             if key.casefold() in _EXTERNAL_ID_KEYS and value.strip():
                 return unquote(value).strip()[:255]

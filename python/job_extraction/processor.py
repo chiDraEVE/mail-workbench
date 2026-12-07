@@ -118,7 +118,7 @@ class EmailJobProcessor:
                     cursor.execute(
                         """UPDATE job_publications
                            SET normalized_url=%s,
-                               external_id=COALESCE(external_id, %s),
+                               external_id=COALESCE(%s, external_id),
                                last_seen_at=CURRENT_TIMESTAMP
                            WHERE id=%s""",
                         (normalized_url, external_job_id(candidate.url), publication_id),

@@ -26,6 +26,7 @@ reports/
 !database/schema.sql
 !database/drop-schema.sql
 !database/clear-data.sql
+!database/backfill-external-ids.sql
 !database/migrations/
 !database/migrations/*.sql
 

@@ -634,7 +634,9 @@ class KimetaExtractor(JobExtractor):
             card = anchor.find_parent("table", class_="mobileStellenanzeigenWidth")
             company_node = card.select_one("span.text[style*='font-weight: bold']") if card else None
             company = company_node.get_text(" ", strip=True) if company_node else None
-            yield _candidate(anchor, self.platform, company=company)
+            details = [node.get_text(" ", strip=True) for node in card.select("span.text")] if card else []
+            location = next((value for value in details if value and value != "|" and value != company), None)
+            yield _candidate(anchor, self.platform, company=company, location=location)
 
 
 class GenericPortalExtractor(JobExtractor):
