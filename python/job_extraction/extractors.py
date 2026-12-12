@@ -282,6 +282,8 @@ class LinkedInExtractor(JobExtractor):
         text = email.text_body or ""
         urls = list(re.finditer(r"https?://www\.linkedin\.com/(?:comm/)?jobs/view/[^\s<>]+", text))
         soup = BeautifulSoup("<html><body></body></html>", "html.parser")
+        html_details = re.sub(r"(?<=\w)\s{2,}(?=\w)", "", email.html_body or "")
+        html_details = re.sub(r"\s+", " ", html_details)
         previous_url_end = 0
         for match in urls:
             lines = [
@@ -291,7 +293,8 @@ class LinkedInExtractor(JobExtractor):
             details = [
                 line for line in lines if line
                 and not re.search(
-                    r"(?:aktiv auf personalsuche|jobangebot ansehen|gehalt von|deine jobbenachrichtigung)",
+                    r"(?:aktiv auf personalsuche|jobangebot ansehen|gehalt von|deine jobbenachrichtigung|"
+                    r"mit lebenslauf und profil bewerben|einfach bewerben|\d+ kontakte)",
                     line, re.IGNORECASE,
                 )
             ]
@@ -301,7 +304,7 @@ class LinkedInExtractor(JobExtractor):
             work_mode = None
             mode_match = re.search(
                 rf"{re.escape(company)}\s*[·|•]\s*{re.escape(location)}\s*\((hybrid|remote|on-site|onsite|vor ort)\)",
-                email.html_body or "", re.IGNORECASE,
+                html_details, re.IGNORECASE,
             )
             if mode_match:
                 work_mode = _linkedin_work_mode(mode_match.group(1))

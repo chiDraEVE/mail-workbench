@@ -36,18 +36,22 @@ class SenderRoutingTests(unittest.TestCase):
 class LinkedInAlertExtractionTests(unittest.TestCase):
     """Assert the fields shown for a LinkedIn alert's Instaffo listing."""
 
-    def test_shopware_alert_maps_company_location_and_hybrid_mode(self) -> None:
+    def test_job_alert_cards_keep_their_own_title_company_location_and_mode(self) -> None:
         email = parse_message((FIXTURES / "linkedin.com_jobalerts-noreply.html").read_bytes())
         candidates = extractor_for_sender(email.sender).extract(email)
 
-        candidate = next(
-            item for item in candidates
-            if item.title == "Shopware Backend Entwickler*in (m/w/d)"
-        )
-        self.assertEqual(candidate.platform, "linkedin")
-        self.assertEqual(candidate.company, "Instaffo")
-        self.assertEqual(candidate.location, "Mannheim")
-        self.assertEqual(candidate.work_mode, "Hybrid")
+        actual = [
+            (job.title, job.company, job.location, job.work_mode)
+            for job in candidates
+        ]
+        self.assertEqual(actual, [
+            ("Shopware Backend Entwickler*in (m/w/d)", "Instaffo", "Mannheim", "Hybrid"),
+            ("Java Backend Developer (m/w/d)", "Materna", "Deutschland", "Remote"),
+            ("Software Engineer – GenAI (all genders)", "Wavestone", "Deutschland", "Remote"),
+            ("Senior Backend Software Engineer (Build Ecosystem team)", "Jobgether", "Deutschland", "Remote"),
+            ("Senior Developer - SAP S/4HANA Sales and Distribution for Disconnected Operations (m/f/d)", "SAP", "Walldorf", "Hybrid"),
+            ("Site Reliability Engineer - SWE", "Jobgether", "Deutschland", "Remote"),
+        ])
 
 
 class OriginalPlatformFixtureTests(unittest.TestCase):
