@@ -64,6 +64,14 @@ Zeitfilter und ermöglicht manuelle Korrekturen an Titel, Unternehmen, Ort und
 Arbeitsmodell. Diese Änderungen aktualisieren die vorhandenen Zeilen in
 `jobs` und `companies`.
 
+Der Bewerbungsreport (`report.php`) speichert seine bearbeitbaren Angaben
+separat in `application_report_entries`. Ein Eintrag muss keinem Datensatz in
+`jobs` zugeordnet sein; eine Trello-Karte wird nur über ihre Karten-ID als
+optionale Referenz ergänzt. Bei bestehenden Datenbanken die Migration
+[`../database/migrations/005_application_report_entries.sql`](../database/migrations/005_application_report_entries.sql)
+einmal ausführen. Neue Installationen erhalten die Tabelle über
+[`../database/schema.sql`](../database/schema.sql).
+
 Anzeigenspezifische URLs, Plattformen und externe IDs liegen in
 `job_publications`. Die externe ID wird beim Verarbeiten einer E-Mail aus einem
 bekannten URL-Parameter (bei Indeed zum Beispiel `jk`) oder, falls keiner

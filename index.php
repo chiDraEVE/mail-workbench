@@ -241,6 +241,8 @@ if ($missingSettings !== []) {
             $companyName = trim((string) ($_POST['company'] ?? ''));
             $location = trim((string) ($_POST['location'] ?? ''));
             $workMode = trim((string) ($_POST['work_mode'] ?? ''));
+            $employmentType = trim((string) ($_POST['employment_type'] ?? ''));
+            $description = trim((string) ($_POST['description'] ?? ''));
             if (!$jobId || $title === '') {
                 throw new RuntimeException('Titel und gültige Job-ID werden benötigt.');
             }
@@ -260,12 +262,15 @@ if ($missingSettings !== []) {
                 }
             }
             $updateJob = $connection->prepare(
-                'UPDATE jobs SET title=:title, employer_company_id=:company, location=:location, work_mode=:mode WHERE id=:id'
+                'UPDATE jobs SET title=:title, employer_company_id=:company, location=:location, work_mode=:mode,
+                 employment_type=:employment_type, description=:description WHERE id=:id'
             );
             $updateJob->execute([
                 ':title' => $title, ':company' => $companyId,
                 ':location' => $location !== '' ? $location : null,
-                ':mode' => $workMode !== '' ? $workMode : null, ':id' => $jobId,
+                ':mode' => $workMode !== '' ? $workMode : null,
+                ':employment_type' => $employmentType !== '' ? $employmentType : null,
+                ':description' => $description !== '' ? $description : null, ':id' => $jobId,
             ]);
             $connection->commit();
             if (isAjaxRequest()) {
@@ -495,7 +500,7 @@ if ($missingSettings !== []) {
         $offset = ($pageNumber - 1) * $pageSize;
 
         $jobsSql = <<<'SQL'
-        SELECT j.id, j.title, c.name AS company_name, j.location, j.work_mode,
+        SELECT j.id, j.title, c.name AS company_name, j.location, j.work_mode, j.employment_type, j.description,
                MIN(p.first_seen_at) AS first_seen_at,
                MAX(p.last_seen_at) AS last_seen_at,
                COUNT(DISTINCT p.id) AS publication_count
@@ -503,7 +508,7 @@ if ($missingSettings !== []) {
         LEFT JOIN companies AS c ON c.id=j.employer_company_id
         LEFT JOIN job_publications AS p ON p.job_id=j.id
         __WHERE__
-        GROUP BY j.id, j.title, c.name, j.location, j.work_mode
+        GROUP BY j.id, j.title, c.name, j.location, j.work_mode, j.employment_type, j.description
         ORDER BY __ORDER_BY__
         LIMIT :limit OFFSET :offset
         SQL;
@@ -855,6 +860,8 @@ function normalizeTrelloListingUrl(string $url): string
                                     <label>Unternehmen<input name="company" maxlength="255" value="<?= escape($job['company_name'] ?? '') ?>"></label>
                                     <label>Ort<input name="location" maxlength="255" value="<?= escape($job['location'] ?? '') ?>"></label>
                                     <label>Arbeitsmodell<input name="work_mode" maxlength="50" value="<?= escape($job['work_mode'] ?? '') ?>" placeholder="Remote, Hybrid, Vor Ort"></label>
+                                    <label>Beschäftigungsart<input name="employment_type" maxlength="100" value="<?= escape($job['employment_type'] ?? '') ?>" placeholder="Vollzeit, Teilzeit, Befristet"></label>
+                                    <label>Stellenbeschreibung<textarea name="description" rows="6" placeholder="Notizen zur Stelle, Anforderungen oder Ansprechpartner"><?= escape($job['description'] ?? '') ?></textarea></label>
                                     <button type="submit">Speichern</button>
                                 </form>
                             </details>

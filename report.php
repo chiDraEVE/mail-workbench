@@ -30,6 +30,12 @@ $databasePassword = $reportSetting('DB_PASSWORD');
 $reportError = null;
 $reportWarnings = [];
 $reportRows = [];
+$monthlyApplications = [];
+$startMonth = $_GET['from'] ?? '2026-08';
+$startMonth = is_string($startMonth) && preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $startMonth) ? $startMonth : '2026-08';
+if ($startMonth < '2026-08') {
+    $startMonth = '2026-08';
+}
 
 if (!$apiKey || !$apiToken || !$configuredBoardId) {
     $reportError = 'TRELLO_API_KEY, TRELLO_API_TOKEN oder TRELLO_BOARD_ID fehlt in der Umgebung.';
@@ -48,6 +54,39 @@ if (!$apiKey || !$apiToken || !$configuredBoardId) {
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
             PDO::ATTR_EMULATE_PREPARES => false,
         ]);
+
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'save_report_entry') {
+            $entryId = filter_var($_POST['entry_id'] ?? null, FILTER_VALIDATE_INT);
+            $cardId = trim((string) ($_POST['trello_card_id'] ?? ''));
+            $title = trim((string) ($_POST['title'] ?? ''));
+            $appliedAt = trim((string) ($_POST['applied_at'] ?? ''));
+            $company = trim((string) ($_POST['company'] ?? ''));
+            $location = trim((string) ($_POST['location'] ?? ''));
+            $rejectionAt = trim((string) ($_POST['rejection_at'] ?? ''));
+            if ($title === '' || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $appliedAt)
+                || $appliedAt < '2026-08-01'
+                || ($rejectionAt !== '' && (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $rejectionAt) || $rejectionAt < '2026-08-01'))) {
+                throw new RuntimeException('Bitte Titel und gültiges Bewerbungsdatum angeben.');
+            }
+            $values = [
+                ':card' => $cardId !== '' ? $cardId : null,
+                ':title' => $title,
+                ':company' => $company !== '' ? $company : null,
+                ':location' => $location !== '' ? $location : null,
+                ':applied' => $appliedAt,
+                ':rejection' => $rejectionAt !== '' ? $rejectionAt : null,
+                ':url' => trim((string) ($_POST['trello_url'] ?? '')) ?: null,
+            ];
+            if ($entryId && $entryId > 0) {
+                $values[':id'] = $entryId;
+                $saveEntry = $connection->prepare('UPDATE application_report_entries SET trello_card_id=:card, title=:title, company_name=:company, location=:location, applied_at=:applied, rejection_at=:rejection, trello_url=:url WHERE id=:id');
+            } else {
+                $saveEntry = $connection->prepare('INSERT INTO application_report_entries (trello_card_id, title, company_name, location, applied_at, rejection_at, trello_url) VALUES (:card, :title, :company, :location, :applied, :rejection, :url)');
+            }
+            $saveEntry->execute($values);
+            header('Location: report.php?' . http_build_query(['from' => $startMonth, 'saved' => '1']));
+            exit;
+        }
 
         $board = trelloReportRequest(
             'GET', 'boards/' . rawurlencode($configuredBoardId),
@@ -157,6 +196,47 @@ if (!$apiKey || !$apiToken || !$configuredBoardId) {
             $reportRows = $expandedRows;
         }
 
+        $entryStatement = $connection->query('SELECT * FROM application_report_entries ORDER BY applied_at DESC, id DESC');
+        $entriesByCard = [];
+        $manualEntries = [];
+        foreach ($entryStatement->fetchAll() as $entry) {
+            if (!empty($entry['trello_card_id'])) {
+                $entriesByCard[(string) $entry['trello_card_id']] = $entry;
+            } else {
+                $manualEntries[] = $entry;
+            }
+        }
+        foreach ($reportRows as &$row) {
+            $cardId = (string) ($row['card']['id'] ?? '');
+            $entry = $entriesByCard[$cardId] ?? null;
+            $row['entry'] = $entry;
+            if ($entry !== null) {
+                $row['application']['date'] = $entry['applied_at'] . 'T12:00:00+01:00';
+                $row['rejection'] = $entry['rejection_at'] !== null ? ['date' => $entry['rejection_at'] . 'T12:00:00+01:00'] : null;
+                $row['job'] = array_merge(is_array($row['job']) ? $row['job'] : [], [
+                    'title' => $entry['title'],
+                    'company_name' => $entry['company_name'],
+                    'location' => $entry['location'],
+                ]);
+            }
+        }
+        unset($row);
+        foreach ($manualEntries as $entry) {
+            $reportRows[] = [
+                'card' => ['id' => '', 'name' => $entry['title'], 'url' => $entry['trello_url'], 'shortUrl' => $entry['trello_url']],
+                'application' => ['date' => $entry['applied_at'] . 'T12:00:00+01:00'],
+                'rejection' => $entry['rejection_at'] !== null ? ['date' => $entry['rejection_at'] . 'T12:00:00+01:00'] : null,
+                'current_kind' => 'application', 'job' => ['title' => $entry['title'], 'company_name' => $entry['company_name'], 'location' => $entry['location'], 'latest_url' => ''],
+                'entry' => $entry, 'manual' => true,
+            ];
+        }
+
+        $startDate = $startMonth . '-01';
+        $reportRows = array_values(array_filter($reportRows, static function (array $row) use ($startDate): bool {
+            $applied = (string) ($row['application']['date'] ?? '');
+            return $applied !== '' && substr($applied, 0, 10) >= $startDate;
+        }));
+
         usort($reportRows, static function (array $left, array $right): int {
             $dateOrder = strcmp(
                 (string) ($right['application']['date'] ?? ''),
@@ -170,9 +250,22 @@ if (!$apiKey || !$apiToken || !$configuredBoardId) {
                 (string) ($right['job']['title'] ?? $right['card']['name'] ?? '')
             );
         });
+
+        foreach ($reportRows as $row) {
+            $applicationDate = $row['application']['date'] ?? null;
+            if (!is_string($applicationDate) || $applicationDate === '') {
+                continue;
+            }
+            try {
+                $month = (new DateTimeImmutable($applicationDate))->setTimezone(new DateTimeZone('Europe/Berlin'))->format('Y-m');
+                $monthlyApplications[$month][(string) ($row['entry']['id'] ?? $row['card']['id'] ?? '')] = true;
+            } catch (Exception $exception) {
+                continue;
+            }
+        }
     } catch (PDOException $exception) {
         error_log('Mail Workbench report database query failed: ' . $exception->getMessage());
-        $reportError = 'Die lokale Datenbank konnte für den Bewerbungsreport nicht gelesen werden.';
+        $reportError = 'Die lokale Datenbank konnte für den Bewerbungsreport nicht gelesen werden. Falls das Update noch fehlt: database/migrations/005_application_report_entries.sql einspielen.';
     } catch (RuntimeException $exception) {
         $reportError = $exception->getMessage();
     }
@@ -276,6 +369,11 @@ function reportCardUrl(array $card): string
         th, td { padding: .7rem; border-bottom: 1px solid color-mix(in srgb, currentColor 25%, transparent); text-align: left; vertical-align: top; }
         th { white-space: nowrap; }
         .muted { color: GrayText; }
+        .rejected { text-decoration: line-through; }
+        .month-count { display: inline-block; margin: .25rem .5rem .25rem 0; padding: .35rem .7rem; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); border-radius: .4rem; }
+        .edit-entry { min-width: 18rem; }
+        .edit-entry label, .manual-entry label { display: block; margin: .35rem 0; }
+        input, button { font: inherit; }
         nav { margin-bottom: 1.5rem; }
     </style>
 </head>
@@ -283,7 +381,9 @@ function reportCardUrl(array $card): string
     <main>
         <nav><a href="index.php">← Zur Jobübersicht</a></nav>
         <h1>Bewerbungsreport</h1>
-        <p>Karten aus „Bewerbung raus“ und „Absagen“, ergänzt mit Stelle, Unternehmen, Ort und dem neuesten Anzeigen-Link aus der lokalen Datenbank. Sortiert nach dem Zeitpunkt in „Bewerbung raus“, neueste zuerst.</p>
+        <p>Nachweis der versendeten Bewerbungen, ergänzt um lokale Jobdaten. Absagen erscheinen zusätzlich in einer eigenen Übersicht.</p>
+        <form method="get"><label for="from">Ab Monat</label> <input id="from" name="from" type="month" min="2026-08" value="<?= reportEscape($startMonth) ?>"> <button type="submit">Filtern</button></form>
+        <?php if (isset($_GET['saved'])): ?><p class="status" role="status">Eintrag gespeichert.</p><?php endif; ?>
 
         <?php if ($reportError !== null): ?>
             <p class="status" role="alert"><?= reportEscape($reportError) ?></p>
@@ -293,10 +393,28 @@ function reportCardUrl(array $card): string
         <?php endforeach; ?>
 
         <?php if ($reportError === null): ?>
+            <details class="manual-entry"><summary>Bewerbung manuell eintragen</summary>
+                <form method="post"><input type="hidden" name="action" value="save_report_entry">
+                    <label>Berufsbezeichnung<input name="title" maxlength="500" required></label>
+                    <label>Unternehmen<input name="company" maxlength="255"></label>
+                    <label>Ort<input name="location" maxlength="255"></label>
+                    <label>Bewerbungsdatum<input name="applied_at" type="date" min="2026-08-01" required></label>
+                    <label>Absagedatum (optional)<input name="rejection_at" type="date"></label>
+                    <label>Trello-Link (optional)<input name="trello_url" type="url"></label>
+                    <button type="submit">Eintrag speichern</button>
+                </form>
+            </details>
             <?php if ($reportRows === []): ?>
-                <p>In den beiden Listen wurden keine Karten gefunden.</p>
+                <p>Im gewählten Zeitraum gibt es noch keine Bewerbungen.</p>
             <?php else: ?>
-                <p class="muted">Die Datumsangaben stammen aus Trellos Kartenaktivität. Der Anzeigen-Link führt zur Publikation mit der höchsten ID in der Datenbank. Die Trello-Karte bleibt separat verlinkt.</p>
+                <h2>Bewerbungen pro Monat</h2>
+                <p><?php if ($monthlyApplications === []): ?>Keine Bewerbungsdaten vorhanden.<?php else: ?>
+                    <?php ksort($monthlyApplications); foreach ($monthlyApplications as $month => $cards): if ($month < $startMonth) continue; $count = count($cards); ?>
+                        <span class="month-count"><strong><?= reportEscape((new DateTimeImmutable($month . '-01'))->format('m.Y')) ?>:</strong> <?= $count ?> von mindestens 3 <?= $count >= 3 ? '✓' : '—' ?></span>
+                    <?php endforeach; ?>
+                <?php endif; ?></p>
+                <p class="muted">Die Bewerbungsdaten stammen aus Trellos Kartenaktivität. Pro Monat zählt jede Karte aus „Bewerbung raus“ einmal. Der Anzeigen-Link führt zur neuesten Publikation; die Trello-Karte bleibt separat verlinkt.</p>
+                <h2>Versendete Bewerbungen</h2>
                 <div class="table-wrap">
                     <table>
                         <thead>
@@ -305,10 +423,10 @@ function reportCardUrl(array $card): string
                                 <th>Berufsbezeichnung</th>
                                 <th>Unternehmen</th>
                                 <th>Ort</th>
-                                <th>Absage am</th>
+                                <th>Absage erhalten</th>
                                 <th>Aktuelle Stellenanzeige</th>
                                 <th>Trello-Karte</th>
-                                <th>Aktuelle Liste</th>
+                                <th>Bearbeiten</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -326,12 +444,10 @@ function reportCardUrl(array $card): string
                                 ?>
                                 <tr>
                                     <td><?= reportEscape(reportDate($applicationAction)) ?></td>
-                                    <td>
-                                        <?= reportEscape((string) (is_array($job) ? $job['title'] : 'Keine lokale Jobzuordnung')) ?>
-                                    </td>
+                                    <td><span class="<?= $rejectionAction !== null ? 'rejected' : '' ?>"><?= reportEscape((string) (is_array($job) ? $job['title'] : ($card['name'] ?? 'Keine lokale Jobzuordnung'))) ?></span></td>
                                     <td><?= reportEscape((string) (is_array($job) ? ($job['company_name'] ?? '') : '')) ?: '—' ?></td>
                                     <td><?= reportEscape((string) (is_array($job) ? ($job['location'] ?? '') : '')) ?: '—' ?></td>
-                                    <td><?= reportEscape(reportDate($rejectionAction)) ?></td>
+                                    <td><?= $rejectionAction !== null ? 'Ja' : 'Nein' ?></td>
                                     <td>
                                         <?php if ($safeLatestUrl): ?>
                                             <a href="<?= reportEscape($latestUrl) ?>" target="_blank" rel="noopener noreferrer">Anzeige öffnen ↗</a>
@@ -345,12 +461,34 @@ function reportCardUrl(array $card): string
                                         <?php else: ?>—<?php endif; ?>
                                         <?php if (!empty($card['closed'])): ?><br><span class="muted">Archiviert</span><?php endif; ?>
                                     </td>
-                                    <td><?= $row['current_kind'] === 'rejection' ? 'Absagen' : 'Bewerbung raus' ?></td>
+                                    <td><details class="edit-entry"><summary>Eintrag bearbeiten</summary>
+                                        <form method="post">
+                                            <input type="hidden" name="action" value="save_report_entry">
+                                            <input type="hidden" name="entry_id" value="<?= (int) ($row['entry']['id'] ?? 0) ?>">
+                                            <input type="hidden" name="trello_card_id" value="<?= reportEscape((string) ($card['id'] ?? '')) ?>">
+                                            <input type="hidden" name="trello_url" value="<?= reportEscape($cardUrl) ?>">
+                                            <label>Berufsbezeichnung<input name="title" maxlength="500" required value="<?= reportEscape((string) (is_array($job) ? $job['title'] : ($card['name'] ?? ''))) ?>"></label>
+                                            <label>Unternehmen<input name="company" maxlength="255" value="<?= reportEscape((string) (is_array($job) ? ($job['company_name'] ?? '') : '')) ?>"></label>
+                                            <label>Ort<input name="location" maxlength="255" value="<?= reportEscape((string) (is_array($job) ? ($job['location'] ?? '') : '')) ?>"></label>
+                                            <label>Bewerbungsdatum<input name="applied_at" type="date" min="2026-08-01" required value="<?= reportEscape(substr((string) ($applicationAction['date'] ?? ''), 0, 10)) ?>"></label>
+                                            <label>Absagedatum<input name="rejection_at" type="date" value="<?= reportEscape(substr((string) ($rejectionAction['date'] ?? ''), 0, 10)) ?>"></label>
+                                            <button type="submit">Speichern</button>
+                                        </form>
+                                    </details></td>
                                 </tr>
                             <?php endforeach; ?>
                         </tbody>
                     </table>
                 </div>
+                <h2>Absagen</h2>
+                <?php $rejectedRows = array_values(array_filter($reportRows, static fn (array $row): bool => $row['rejection'] !== null)); ?>
+                <?php if ($rejectedRows === []): ?><p>Noch keine Absagen erfasst.</p><?php else: ?>
+                    <div class="table-wrap"><table><thead><tr><th>Absage am</th><th>Berufsbezeichnung</th><th>Unternehmen</th><th>Trello-Karte</th></tr></thead><tbody>
+                        <?php foreach ($rejectedRows as $row): $job = $row['job']; $cardUrl = reportCardUrl($row['card']); ?>
+                            <tr><td><?= reportEscape(reportDate($row['rejection'])) ?></td><td><?= reportEscape((string) (is_array($job) ? $job['title'] : $row['card']['name'])) ?></td><td><?= reportEscape((string) (is_array($job) ? ($job['company_name'] ?? '') : '')) ?: '—' ?></td><td><?php if ($cardUrl !== ''): ?><a href="<?= reportEscape($cardUrl) ?>" target="_blank" rel="noopener noreferrer">Karte öffnen ↗</a><?php endif; ?></td></tr>
+                        <?php endforeach; ?>
+                    </tbody></table></div>
+                <?php endif; ?>
             <?php endif; ?>
         <?php endif; ?>
     </main>
