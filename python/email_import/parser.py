@@ -53,6 +53,10 @@ def _repair_unfolded_header_lines(raw: bytes) -> bytes:
             in_headers = False
         elif in_headers and not line[:1].isspace() and b":" not in line:
             line = b" " + line
+        elif not in_headers and line.startswith(b"  "):
+            # Thunderbird fixtures can indent every MIME body line by two
+            # spaces, including nested part headers and boundary markers.
+            line = line[2:]
         repaired.append(line)
     # A few exported multipart messages have indentation before MIME boundary
     # markers, which makes the stdlib parser treat the complete body as text.
@@ -80,11 +84,30 @@ def parse_message(raw: bytes) -> EmailRecord:
         from_match = re.search(rb"(?m)^From:\s*", raw)
         date_match = re.search(rb"(?m)^Date:\s*", raw)
         if from_match and date_match:
-            header_start = min(from_match.start(), date_match.start())
+            to_match = re.search(rb"(?m)^To:\s*", raw)
+            header_start = min(
+                match.start() for match in (from_match, to_match) if match
+            )
             recovered_raw = _repair_unfolded_header_lines(raw[header_start:])
             recovered = BytesParser(policy=policy.default).parsebytes(recovered_raw)
             recovered_senders = getaddresses(recovered.get_all("From", []))
             if any(address for _, address in recovered_senders):
+                message = recovered
+
+    # Some forwarded/exported messages indent MIME boundaries, causing the
+    # parser to treat a multipart body as one plain-text block. Recover those
+    # parts even when the From header was already parsed correctly.
+    if not message.is_multipart() and message.get_content_type().lower().startswith("multipart/"):
+        from_match = re.search(rb"(?m)^From:\s*", raw)
+        date_match = re.search(rb"(?m)^Date:\s*", raw)
+        if from_match and date_match:
+            to_match = re.search(rb"(?m)^To:\s*", raw)
+            header_start = min(
+                match.start() for match in (from_match, to_match) if match
+            )
+            recovered_raw = _repair_unfolded_header_lines(raw[header_start:])
+            recovered = BytesParser(policy=policy.default).parsebytes(recovered_raw)
+            if recovered.is_multipart():
                 message = recovered
     sender_addresses = getaddresses(message.get_all("From", []))
     sender = next((address for _, address in sender_addresses if address), None)

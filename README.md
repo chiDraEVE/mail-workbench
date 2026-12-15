@@ -235,8 +235,8 @@ More details: [Database setup](docs/database.md) and [Testing](docs/testing.md).
 
 Configure `MAIL_SOURCE_TYPE=mbox`, `MAIL_SOURCE_PATH`, and the required
 `JOB_SENDER_ALLOWLIST` in `.env` to point to one Thunderbird MBOX file and list
-the exact sender addresses to import. Sender addresses are kept in the ignored
-local `.env` file and are not stored in the database.
+the sender addresses or domains to import. A domain includes its subdomains.
+The allowlist is kept in the ignored local `.env` file and is not stored in the database.
 
 For a new database, apply the current `database/schema.sql` as described in
 [Database setup](docs/database.md). If an existing database still has the

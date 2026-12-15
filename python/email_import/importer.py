@@ -14,9 +14,23 @@ from .parser import parse_message
 LOGGER = logging.getLogger(__name__)
 
 def sender_is_allowed(sender: str | None, allowed_senders: Iterable[str]) -> bool:
-    """Return whether a sender mailbox exactly matches an approved address."""
+    """Allow an exact mailbox entry or a matching sender domain."""
     address = parseaddr(sender or "")[1].lower()
-    return bool(address and address in {item.strip().lower() for item in allowed_senders})
+    if "@" not in address:
+        return False
+    domain = address.rsplit("@", 1)[1].rstrip(".")
+    for configured in allowed_senders:
+        item = configured.strip().lower()
+        if not item:
+            continue
+        if "@" in item and not item.startswith("@"):
+            if address == item:
+                return True
+            continue
+        allowed_domain = item.lstrip("@").rstrip(".")
+        if domain == allowed_domain or domain.endswith("." + allowed_domain):
+            return True
+    return False
 
 
 def _existing_email(cursor, record: EmailRecord):

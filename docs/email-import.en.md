@@ -23,13 +23,15 @@ provides raw message bytes; parsing, sender filtering, deduplication, and
 storage then use the shared `EmailRecord` model. A future IMAP adapter can
 implement the same interface.
 
-Only exact sender addresses in the required `JOB_SENDER_ALLOWLIST` are
-imported. Matching is case-insensitive; the display name and formatting of the
-`From` header do not matter. Keep this personal list in the local `.env` file,
-which Git ignores. It is neither hardcoded nor stored in the database. Add only
-confirmed job alert senders, since general platform or recruiter addresses may
-also be used for application updates and unrelated messages. Messages from
-unlisted senders are counted and skipped without being stored in the database.
+Exact sender addresses or sender domains in the required `JOB_SENDER_ALLOWLIST`
+are imported. Matching is case-insensitive, and a domain also matches its
+subdomains: `stepstone.de` includes `info@jobagent.stepstone.de`. The display
+name and formatting of the `From` header do not matter. Keep this personal list
+in the local `.env` file, which Git ignores. It is neither hardcoded nor stored
+in the database. Add only confirmed job alert senders or domains, since general
+platform or recruiter addresses may also be used for application updates and
+unrelated messages. Messages from unlisted senders are counted and skipped
+without being stored in the database.
 
 The actual sender from the `From` header is stored in
 `email_messages.sender`. Separately, `email_imports.source_type` identifies the
@@ -54,7 +56,7 @@ their source email through `email_observations`. The Indeed extractor also
 stores company, location, and description; additional metadata can be added
 per portal.
 
-New portals still need their exact sender addresses in
+New portals still need their sender addresses or domains in
 `JOB_SENDER_ALLOWLIST`. Otherwise their messages are filtered during import
 before any extractor can process them.
 
@@ -110,7 +112,7 @@ JOB_SENDER_ALLOWLIST=job-alerts@example.invalid,another-alert@example.invalid
 ```
 
 `JOB_SENDER_ALLOWLIST` is required and contains a comma-separated list of
-exact sender addresses. If the list is missing or empty, the importer exits
+exact sender addresses or domains. If the list is missing or empty, the importer exits
 with a clear error.
 
 After setting up the database and installing dependencies, run the importer

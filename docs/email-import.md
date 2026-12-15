@@ -25,15 +25,17 @@ Deduplizierung und Repository verwenden danach ausschließlich das gemeinsame
 `EmailRecord`-Modell. Ein zukünftiger IMAP-Adapter kann dieselbe Schnittstelle
 implementieren.
 
-Nur exakte E-Mail-Absender aus der verpflichtenden `JOB_SENDER_ALLOWLIST`
-werden importiert. Der Abgleich ignoriert Groß-/Kleinschreibung; Anzeigename
-und Formatierung des `From`-Headers spielen keine Rolle. Die persönliche Liste
-liegt in der lokalen `.env`-Datei, die Git ignoriert. Sie ist weder im Code
-hinterlegt noch in der Datenbank gespeichert. Trage dort nur bestätigte
-Job-Absender ein, da allgemeine Plattform- oder Recruiter-Absender auch
-Bewerbungsupdates und andere Nachrichten umfassen können. Nicht gelistete
-Nachrichten werden gezählt und übersprungen, aber nicht in der Datenbank
-gespeichert.
+Exakte E-Mail-Adressen oder Absenderdomains aus der verpflichtenden
+`JOB_SENDER_ALLOWLIST` werden importiert. Der Abgleich ignoriert
+Groß-/Kleinschreibung; eine Domain umfasst auch ihre Subdomains, sodass
+`stepstone.de` zum Beispiel `info@jobagent.stepstone.de` einschließt.
+Anzeigename und Formatierung des `From`-Headers spielen keine Rolle. Die
+persönliche Liste liegt in der lokalen `.env`-Datei, die Git ignoriert. Sie ist
+weder im Code hinterlegt noch in der Datenbank gespeichert. Trage dort nur
+bestätigte Job-Absender oder Domains ein, da allgemeine Plattform- oder
+Recruiter-Absender auch Bewerbungsupdates und andere Nachrichten umfassen
+können. Nicht gelistete Nachrichten werden gezählt und übersprungen, aber
+nicht in der Datenbank gespeichert.
 
 Der tatsächliche Absender aus dem `From`-Header wird in
 `email_messages.sender` gespeichert. Davon getrennt bezeichnet
@@ -58,7 +60,7 @@ Ortsangaben garantieren. Erkannte Stellen werden als `jobs` und
 Ursprungs-E-Mail verknüpft. Der Indeed-Extractor übernimmt zusätzlich Firma,
 Ort und Beschreibung; weitere Metadaten können pro Portal ergänzt werden.
 
-Neue Portale müssen weiterhin mit ihrer exakten Absenderadresse in
+Neue Portale müssen weiterhin mit ihrer Absenderadresse oder Domain in
 `JOB_SENDER_ALLOWLIST` stehen. Andernfalls werden ihre Nachrichten bereits beim
 Import herausgefiltert und erreichen keinen Extractor.
 
@@ -116,7 +118,7 @@ JOB_SENDER_ALLOWLIST=job-alerts@example.invalid,another-alert@example.invalid
 ```
 
 `JOB_SENDER_ALLOWLIST` ist erforderlich und enthält eine kommaseparierte Liste
-exakter Absenderadressen. Ohne gültige Liste bricht der Import mit einer
+exakter Absenderadressen oder Domains. Ohne gültige Liste bricht der Import mit einer
 verständlichen Fehlermeldung ab.
 Nach Datenbankeinrichtung und Installation der Abhängigkeiten den Import mit dem
 Befehl im Abschnitt [E-Mail-Import der README](../README.md#e-mail-import)

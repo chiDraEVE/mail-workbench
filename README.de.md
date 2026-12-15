@@ -221,7 +221,7 @@ Weitere Informationen: [Datenbank einrichten](docs/database.de.md) und [Tests](d
 
 ## E-Mail-Import
 
-In `.env` `MAIL_SOURCE_TYPE=mbox`, `MAIL_SOURCE_PATH` und die erforderliche `JOB_SENDER_ALLOWLIST` setzen. Damit werden eine Thunderbird-MBOX-Datei und die exakten Absenderadressen festgelegt, deren Nachrichten importiert werden. Die Absenderliste liegt in der lokalen, von Git ignorierten `.env`-Datei und wird nicht in der Datenbank gespeichert.
+In `.env` `MAIL_SOURCE_TYPE=mbox`, `MAIL_SOURCE_PATH` und die erforderliche `JOB_SENDER_ALLOWLIST` setzen. Damit werden eine Thunderbird-MBOX-Datei und die zugelassenen Absenderadressen oder -domains festgelegt. Eine Domain schließt ihre Subdomains ein. Die Absenderliste liegt in der lokalen, von Git ignorierten `.env`-Datei und wird nicht in der Datenbank gespeichert.
 
 Für eine neue Datenbank das aktuelle `database/schema.sql` wie unter [Datenbank einrichten](docs/database.de.md) beschrieben einspielen. Hat eine bestehende Datenbank noch die frühere E-Mail-Tabellenstruktur, stattdessen einmalig die Migration aus dem Projektverzeichnis anwenden:
 

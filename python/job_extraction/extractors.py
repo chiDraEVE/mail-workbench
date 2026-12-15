@@ -486,9 +486,63 @@ class XingExtractor(JobExtractor):
 
 
 class StepstoneExtractor(JobExtractor):
-    """Extract the featured job from Stepstone recommendation emails."""
+    """Extract job cards from Stepstone recommendation emails."""
 
     platform = "stepstone"
+
+    def extract(self, email: EmailRecord) -> list[JobCandidate]:
+        """Prefer the plain-text card sequence, then fall back to HTML."""
+        if email.text_body:
+            candidates = _unique_candidates(self._extract_from_text(email))
+            if candidates:
+                return candidates
+        return super().extract(email)
+
+    def _extract_from_text(self, email: EmailRecord) -> Iterable[JobCandidate | None]:
+        """Read title, tracking URL, company, and location from each text card."""
+        lines = (email.text_body or "").splitlines()
+        soup = BeautifulSoup("<html><body></body></html>", "html.parser")
+        for index, raw_line in enumerate(lines):
+            url = raw_line.strip()
+            if not url.startswith("https://click.stepstone.de/f/a/"):
+                continue
+
+            preceding = next((_compact_line(line) for line in reversed(lines[:index]) if _compact_line(line)), "")
+            title = preceding
+            if title.casefold().startswith("passt "):
+                title = next(
+                    (_compact_line(line) for line in reversed(lines[:index - 1]) if _compact_line(line)),
+                    "",
+                )
+            if not title or title.casefold() in {
+                "weitere passende jobs anzeigen", "e-mail-einstellungen verwalten",
+                "diese e-mail abbestellen", "nutzungsbedingungen",
+                "datenschutzerklärung", "kontakt", "impressum",
+            }:
+                continue
+
+            following = []
+            for line in lines[index + 1:]:
+                clean_line = _compact_line(line)
+                if clean_line:
+                    following.append(clean_line)
+                if len(following) >= 6:
+                    break
+            if len(following) < 2:
+                continue
+            company, location = following[:2]
+            if (len(company) > 180 or len(location) > 180
+                    or company.startswith("http") or location.startswith("http")):
+                continue
+
+            anchor = soup.new_tag("a", href=_compact_url(url))
+            anchor.string = title
+            detail_text = " ".join(following[2:6]).casefold()
+            work_mode = "Remote" if "homeoffice" in detail_text else None
+            yield _candidate(
+                anchor, self.platform, title=title, company=company,
+                location=location, work_mode=work_mode,
+            )
 
     def extract_from_soup(self, soup: BeautifulSoup, email: EmailRecord):
         """Use the subject or heading as title and locate its application link."""
