@@ -65,9 +65,14 @@ before any extractor can process them.
 `job_publications.normalized_url` for matching. Host casing, default ports,
 fragments, common tracking parameters (`utm_*`, `gclid`, `fbclid`, etc.), and
 query parameter ordering are normalized. Job identifiers and other query
-parameters are retained. The original URL remains in `url`. The schema does
+parameters are retained. LinkedIn job URLs are also stored in `url` without
+tracking parameters; other portals retain the original URL. The schema does
 not enforce uniqueness for normalized URLs; the application looks up existing
 publications when saving candidates.
+
+For existing LinkedIn job URLs, run
+[`../database/migrations/006_clean_linkedin_job_urls.sql`](../database/migrations/006_clean_linkedin_job_urls.sql)
+once. New links are cleaned during import.
 
 The MIME parser decodes text and HTML parts using the charset declared for each
 MIME part. The database uses `utf8mb4`. Opening a stored HTML part as a separate

@@ -90,6 +90,23 @@ def normalize_job_url(url: str) -> str:
     return urlunsplit((scheme, hostname, path, query, ""))
 
 
+def canonical_job_url(url: str) -> str:
+    """Return a clean public URL for platforms whose query is only tracking.
+
+    LinkedIn job links carry per-recipient tracking parameters. Their stable
+    job path is sufficient to open the listing and identify the publication.
+    Other platforms keep the original URL because query values may be needed.
+    """
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return url.strip()
+    if _host_is(host, "linkedin.com") and re.search(r"/(?:comm/)?jobs/view/[^/]+/?$", parts.path):
+        return normalize_job_url(url)
+    return url.strip()
+
+
 def external_job_id(url: str) -> str | None:
     """Extract a platform listing ID from its stable URL component."""
     try:

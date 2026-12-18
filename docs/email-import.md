@@ -69,10 +69,15 @@ Import herausgefiltert und erreichen keinen Extractor.
 in `job_publications.normalized_url` gespeichert. Vereinheitlicht werden
 Host-Schreibweise, Standardports, Fragmente, übliche Tracking-Parameter
 (`utm_*`, `gclid`, `fbclid` usw.) und die Reihenfolge der Query-Parameter.
-Stellenkennungen und sonstige Query-Parameter bleiben erhalten. Die Original-URL
-steht weiterhin in `url`. Das Schema erzwingt keine Eindeutigkeit der
+Stellenkennungen und sonstige Query-Parameter bleiben erhalten. LinkedIn-Joblinks
+werden auch in `url` ohne Trackingparameter gespeichert; für andere Portale
+bleibt die ursprüngliche URL erhalten. Das Schema erzwingt keine Eindeutigkeit der
 normalisierten URL; die Anwendung sucht beim Speichern nach vorhandenen
 Veröffentlichungen.
+
+Für vorhandene LinkedIn-Joblinks kann einmalig
+[`../database/migrations/006_clean_linkedin_job_urls.sql`](../database/migrations/006_clean_linkedin_job_urls.sql)
+ausgeführt werden. Neue Links werden bereits beim Import bereinigt.
 
 Der MIME-Parser dekodiert Text- und HTML-Teile anhand des für den jeweiligen
 MIME-Teil angegebenen Zeichensatzes. Die Datenbank verwendet `utf8mb4`. Wird ein

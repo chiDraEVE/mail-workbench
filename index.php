@@ -61,6 +61,7 @@ $automaticTrelloLabelNames = [
 $trelloCardsById = [];
 $trelloError = null;
 $trelloMessage = null;
+$titleOverrideConfirmation = null;
 $trelloReady = false;
 $trelloSearch = $_GET['trello_search'] ?? '';
 $trelloSearch = is_string($trelloSearch) ? trim($trelloSearch) : '';
@@ -318,12 +319,43 @@ if ($missingSettings !== []) {
                                     . (string) ($card['idBoard'] ?? 'unbekannt')
                                     . ', konfiguriert: ' . $trelloBoardApiId . ').';
                             } else {
+                                $jobTitleStatement = $connection->prepare(
+                                    'SELECT j.title, c.name AS company_name, j.location
+                                     FROM jobs AS j LEFT JOIN companies AS c ON c.id=j.employer_company_id
+                                     WHERE j.id=:id'
+                                );
+                                $jobTitleStatement->execute([':id' => $jobId]);
+                                $jobForCard = $jobTitleStatement->fetch();
+                                $cardNameParts = array_filter([
+                                    trim((string) ($jobForCard['title'] ?? '')),
+                                    trim((string) ($jobForCard['company_name'] ?? '')),
+                                    trim((string) ($jobForCard['location'] ?? '')),
+                                ], static fn (string $part): bool => $part !== '');
+                                $jobTitle = implode(' – ', $cardNameParts);
+                                $titleDiffers = !titlesMatch($jobTitle, (string) ($card['name'] ?? ''));
+                                if ($titleDiffers && ($_POST['confirm_title_override'] ?? '') !== '1') {
+                                    $titleOverrideConfirmation = [
+                                        'job_id' => $jobId,
+                                        'card_id' => (string) $card['id'],
+                                        'card_name' => (string) ($card['name'] ?? ''),
+                                        'job_title' => $jobTitle,
+                                        'card_description' => (string) ($_POST['card_description'] ?? ''),
+                                    ];
+                                    $trelloMessage = 'Der vorgesehene Kartentitel unterscheidet sich vom aktuellen Trello-Kartentitel. Bitte bestätige, ob er überschrieben werden soll.';
+                                } else {
                                 $cardDescription = trim((string) ($_POST['card_description'] ?? ''));
+                                $cardUpdates = [];
+                                if ($titleDiffers) {
+                                    $cardUpdates['name'] = $jobTitle;
+                                }
                                 if ($cardDescription !== '') {
+                                    $cardUpdates['desc'] = $cardDescription;
+                                }
+                                if ($cardUpdates !== []) {
                                     trelloRequest(
                                         'PUT', 'cards/' . rawurlencode((string) $card['id']),
                                         $trelloApiKey, $trelloApiToken,
-                                        ['desc' => $cardDescription]
+                                        $cardUpdates
                                     );
                                 }
                                 $insertMapping = $connection->prepare(
@@ -375,6 +407,7 @@ if ($missingSettings !== []) {
                                 }
                                 header('Location: ?' . $query);
                                 exit;
+                                }
                             }
                         } catch (RuntimeException $exception) {
                             $trelloMessage = $exception->getMessage();
@@ -477,7 +510,11 @@ if ($missingSettings !== []) {
         }
 
         if (isAjaxRequest() && in_array($requestedAction, ['delete_job', 'delete_jobs', 'save_job', 'link_trello_card', 'create_trello_card'], true)) {
-            sendJsonResponse(['success' => false, 'message' => $actionMessage ?? $trelloMessage ?? 'Die Aktion konnte nicht abgeschlossen werden.'], 422);
+            sendJsonResponse([
+                'success' => false,
+                'message' => $actionMessage ?? $trelloMessage ?? 'Die Aktion konnte nicht abgeschlossen werden.',
+                'confirm_title_override' => $titleOverrideConfirmation,
+            ], $titleOverrideConfirmation !== null ? 409 : 422);
         }
 
         $availablePlatforms = $connection->query('SELECT DISTINCT platform FROM job_publications ORDER BY platform')->fetchAll(PDO::FETCH_COLUMN);
@@ -590,6 +627,12 @@ function lowercase(string $value): string
     return function_exists('mb_strtolower') ? mb_strtolower($value) : strtolower($value);
 }
 
+function titlesMatch(string $left, string $right): bool
+{
+    $normalize = static fn (string $title): string => lowercase(trim(preg_replace('/\s+/u', ' ', $title) ?? $title));
+    return $normalize($left) === $normalize($right);
+}
+
 function trelloCardUrl(array $card): string
 {
     if (!empty($card['shortLink'])) {
@@ -667,6 +710,12 @@ function normalizeTrelloListingUrl(string $url): string
     $path = $parts['path'] ?? '/';
     $query = [];
     parse_str($parts['query'] ?? '', $query);
+    $bareHost = preg_replace('/^www\./i', '', $host) ?? $host;
+    if (($bareHost === 'linkedin.com' || str_ends_with($bareHost, '.linkedin.com'))
+        && preg_match('~/(?:comm/)?jobs/view/[^/]+/?$~', $path)) {
+        $path = rtrim($path, '/');
+        $query = [];
+    }
     foreach (array_keys($query) as $key) {
         if (str_starts_with(strtolower((string) $key), 'utm_')
             || in_array(strtolower((string) $key), ['gclid', 'dclid', 'fbclid', 'msclkid', 'twclid', 'yclid', 'mc_cid', 'mc_eid', 'ref', 'referrer'], true)) {
@@ -736,6 +785,18 @@ function normalizeTrelloListingUrl(string $url): string
                 <?php endif; ?>
                 <?php if ($trelloMessage !== null): ?>
                     <p class="status" role="status"><?= escape($trelloMessage) ?></p>
+                <?php endif; ?>
+                <?php if ($titleOverrideConfirmation !== null): ?>
+                    <form method="post" class="status">
+                        <input type="hidden" name="action" value="link_trello_card">
+                        <input type="hidden" name="job_id" value="<?= (int) $titleOverrideConfirmation['job_id'] ?>">
+                        <input type="hidden" name="trello_board_api_id" value="<?= escape($trelloBoardApiId) ?>">
+                        <input type="hidden" name="trello_card_id" value="<?= escape($titleOverrideConfirmation['card_id']) ?>">
+                        <input type="hidden" name="card_description" value="<?= escape($titleOverrideConfirmation['card_description']) ?>">
+                        <input type="hidden" name="confirm_title_override" value="1">
+                        <p>Aktueller Kartentitel: <strong><?= escape($titleOverrideConfirmation['card_name']) ?></strong><br>Vorgesehener Kartentitel: <strong><?= escape($titleOverrideConfirmation['job_title']) ?></strong></p>
+                        <button type="submit">Kartentitel überschreiben und zuordnen</button>
+                    </form>
                 <?php endif; ?>
                 <?php if (($_GET['notice'] ?? '') === 'linked'): ?>
                     <p class="status" role="status">Job wurde einer vorhandenen Trello-Karte zugeordnet.
@@ -881,7 +942,7 @@ function normalizeTrelloListingUrl(string $url): string
                                 ?>
                                 <div class="publication">
                                     <?php if ($safeUrl): ?>
-                                        <a href="<?= escape($publication['url']) ?>" target="_blank" rel="noopener noreferrer"
+                                        <a href="<?= escape(normalizeTrelloListingUrl($publication['url'])) ?>" target="_blank" rel="noopener noreferrer"
                                            aria-label="<?= escape($publication['platform']) ?>: Stellenanzeige öffnen">
                                             <?= escape($publication['platform']) ?> ↗
                                         </a>
@@ -1033,12 +1094,24 @@ function normalizeTrelloListingUrl(string $url): string
                 const submittedJobId = submittedData.get('job_id');
                 if (submittedJobId) submittedJobIds.push(String(submittedJobId));
                 try {
-                    const response = await fetch(window.location.pathname, {
+                    let response = await fetch(window.location.pathname, {
                         method: 'POST',
                         body: submittedData,
                         headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' },
                     });
-                    const result = await response.json();
+                    let result = await response.json();
+                    if (result.confirm_title_override) {
+                        const confirmDetails = result.confirm_title_override;
+                        const promptText = `Der aktuelle Kartentitel lautet „${confirmDetails.card_name}“, der vorgesehene Titel lautet „${confirmDetails.job_title}“.\n\nSoll der Kartentitel überschrieben und die Karte zugeordnet werden?`;
+                        if (!window.confirm(promptText)) throw new Error('Zuordnung abgebrochen.');
+                        submittedData.set('confirm_title_override', '1');
+                        response = await fetch(window.location.pathname, {
+                            method: 'POST',
+                            body: submittedData,
+                            headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' },
+                        });
+                        result = await response.json();
+                    }
                     if (!response.ok || !result.success) throw new Error(result.message || 'Die Aktion ist fehlgeschlagen.');
 
                     if (result.title !== undefined) {

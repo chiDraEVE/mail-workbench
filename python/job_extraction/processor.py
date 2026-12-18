@@ -9,7 +9,7 @@ import unicodedata
 from python.email_import.models import EmailRecord
 from .extractors import extractor_for_sender
 from .models import JobCandidate, ProcessingSummary
-from .urls import external_job_id, normalize_job_url
+from .urls import canonical_job_url, external_job_id, normalize_job_url
 
 LOGGER = logging.getLogger(__name__)
 
@@ -90,6 +90,7 @@ class EmailJobProcessor:
         try:
             for candidate in candidates:
                 normalized_url = normalize_job_url(candidate.url)
+                stored_url = canonical_job_url(candidate.url)
                 cursor.execute(
                     """SELECT id, job_id FROM job_publications
                        WHERE normalized_url=%s OR (normalized_url IS NULL AND url=%s)
@@ -117,24 +118,41 @@ class EmailJobProcessor:
                     company_id = self._company_id(cursor, candidate.company)
                     cursor.execute(
                         """UPDATE job_publications
-                           SET normalized_url=%s,
+                           SET url=CASE WHEN %s=1 THEN %s ELSE url END,
+                               normalized_url=%s,
                                external_id=COALESCE(%s, external_id),
                                last_seen_at=CURRENT_TIMESTAMP
                            WHERE id=%s""",
-                        (normalized_url, external_job_id(candidate.url), publication_id),
+                        (stored_url != candidate.url, stored_url, normalized_url,
+                         external_job_id(candidate.url), publication_id),
                     )
                     if job_id is not None:
-                        cursor.execute(
-                            """UPDATE jobs SET
-                               employer_company_id=COALESCE(employer_company_id, %s),
-                               location=COALESCE(location, %s),
-                               description=COALESCE(description, %s),
-                               employment_type=COALESCE(employment_type, %s),
-                               work_mode=COALESCE(work_mode, %s)
-                               WHERE id=%s""",
-                            (company_id, candidate.location, candidate.description,
-                             candidate.employment_type, candidate.work_mode, job_id),
-                        )
+                        if candidate.platform.casefold() == "linkedin":
+                            cursor.execute(
+                                """UPDATE jobs SET
+                                   title=%s,
+                                   employer_company_id=COALESCE(%s, employer_company_id),
+                                   location=COALESCE(%s, location),
+                                   description=COALESCE(%s, description),
+                                   employment_type=COALESCE(%s, employment_type),
+                                   work_mode=COALESCE(%s, work_mode)
+                                   WHERE id=%s""",
+                                (candidate.title, company_id, candidate.location,
+                                 candidate.description, candidate.employment_type,
+                                 candidate.work_mode, job_id),
+                            )
+                        else:
+                            cursor.execute(
+                                """UPDATE jobs SET
+                                   employer_company_id=COALESCE(employer_company_id, %s),
+                                   location=COALESCE(location, %s),
+                                   description=COALESCE(description, %s),
+                                   employment_type=COALESCE(employment_type, %s),
+                                   work_mode=COALESCE(work_mode, %s)
+                                   WHERE id=%s""",
+                                (company_id, candidate.location, candidate.description,
+                                 candidate.employment_type, candidate.work_mode, job_id),
+                            )
                 else:
                     company_id = self._company_id(cursor, candidate.company)
                     normalized_company = " ".join((candidate.company or "").split()).casefold()
@@ -176,7 +194,7 @@ class EmailJobProcessor:
                            VALUES (%s, %s, %s, %s, %s, %s)""",
                         (
                             job_id, candidate.platform, external_job_id(candidate.url),
-                            candidate.url, normalized_url, candidate.title,
+                            stored_url, normalized_url, candidate.title,
                         ),
                     )
                     publication_id = cursor.lastrowid

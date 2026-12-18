@@ -140,4 +140,9 @@ verwendest. Bei einer Neuinstallation ist die Tabelle bereits in
 Beim Zuordnen zu einer bestehenden Karte werden die Anzeigen-URLs des Jobs nach
 Normalisierung mit den Kartenanhängen verglichen. Fehlende URLs werden ergänzt;
 vorhandene Anhänge bleiben zur manuellen Prüfung und Bereinigung bestehen.
+Der vorgesehene Kartentitel besteht aus Berufsbezeichnung, Unternehmen und Ort
+(leere Angaben werden ausgelassen und die Teile mit „ – “ verbunden). Weicht
+dieser Titel vom aktuellen Kartentitel ab, zeigt die Oberfläche beide Titel an
+und fragt vor der Zuordnung nach einer Bestätigung. Danach wird der vollständige
+vorgesehene Titel auf die Karte gesetzt.
 

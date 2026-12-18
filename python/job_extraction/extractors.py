@@ -298,16 +298,39 @@ class LinkedInExtractor(JobExtractor):
                     line, re.IGNORECASE,
                 )
             ]
-            if len(details) < 3:
+            if len(details) < 2:
                 continue
-            title, company, location = details[-3:]
-            work_mode = None
-            mode_match = re.search(
-                rf"{re.escape(company)}\s*[·|•]\s*{re.escape(location)}\s*\((hybrid|remote|on-site|onsite|vor ort)\)",
-                html_details, re.IGNORECASE,
-            )
-            if mode_match:
-                work_mode = _linkedin_work_mode(mode_match.group(1))
+            # LinkedIn text alerts put the title immediately before the
+            # company/location pair. Prefer the explicit German job-title
+            # suffix when present; this avoids shifting onto neighboring
+            # metadata lines when the template adds another label.
+            title_index = next((
+                index for index in range(len(details) - 1, -1, -1)
+                if re.search(r"\((?:m\s*/\s*w\s*/\s*d|m\s*/\s*f\s*/\s*d|all genders)\)\s*$", details[index], re.IGNORECASE)
+            ), None)
+            if title_index is not None and len(details) >= title_index + 2:
+                title = details[title_index]
+                company_line = details[title_index + 1]
+                location_line = details[title_index + 2] if len(details) > title_index + 2 else None
+                company, location = _split_linkedin_company_location(
+                    company_line, location_line,
+                )
+                work_mode = _linkedin_work_mode(" ".join(part for part in (company_line, location_line or "") if part))
+                if not company:
+                    title, company, location = details[-3:]
+                    work_mode = None
+            else:
+                if len(details) < 3:
+                    continue
+                title, company, location = details[-3:]
+                work_mode = _linkedin_work_mode(location)
+            if work_mode is None and company and location:
+                mode_match = re.search(
+                    rf"{re.escape(company)}\s*[·|•]\s*{re.escape(location)}\s*\((hybrid|remote|on-site|onsite|vor ort)\)",
+                    html_details, re.IGNORECASE,
+                )
+                if mode_match:
+                    work_mode = _linkedin_work_mode(mode_match.group(1))
             anchor = soup.new_tag("a", href=match.group(0).rstrip(".,);"))
             anchor.string = title
             yield _candidate(
@@ -422,20 +445,11 @@ def _linkedin_company_location_mode(anchor: Tag) -> tuple[str | None, str | None
             ]
             if not details:
                 continue
-            company = details[0]
-            location = None
+            company, location = _split_linkedin_company_location(
+                details[0], details[1] if len(details) > 1 else None,
+            )
             work_mode = None
-            # LinkedIn can flatten company, location and work mode into one
-            # visual row, for example "Instaffo · Mannheim (Hybrid)".
-            first_parts = re.split(r"\s*[·|•]\s*", company, maxsplit=1)
-            if len(first_parts) == 2 and _linkedin_work_mode(first_parts[1]):
-                company, combined_location = first_parts
-                work_mode = _linkedin_work_mode(combined_location)
-                location = re.sub(
-                    r"\s*[,(]?\s*(?:hybrid|remote|on-site|onsite|vor ort)\s*\)?\s*$",
-                    "", combined_location, flags=re.IGNORECASE,
-                ).strip()
-            for line in details[1:]:
+            for line in details:
                 mode = _linkedin_work_mode(line)
                 if mode:
                     work_mode = mode
@@ -445,10 +459,29 @@ def _linkedin_company_location_mode(anchor: Tag) -> tuple[str | None, str | None
                     ).strip()
                     if not location and parsed_location:
                         location = parsed_location
-                elif location is None:
-                    location = line
             return company[:255], location[:255] if location else None, work_mode
     return None, None, None
+
+
+def _split_linkedin_company_location(
+    company_line: str, location_line: str | None = None,
+) -> tuple[str, str | None]:
+    """Split LinkedIn's company and location row at its visual separator."""
+    parts = re.split(r"\s*[·•|]\s*", company_line, maxsplit=1)
+    if len(parts) == 2:
+        company, inline_location = parts
+        inline_location = re.sub(
+            r"\s*[,(]?\s*(?:hybrid|remote|on-site|onsite|vor ort)\s*\)?\s*$",
+            "", inline_location, flags=re.IGNORECASE,
+        ).strip()
+        return company.strip()[:255], (inline_location or None)
+    location = location_line.strip() if location_line else None
+    if location:
+        location = re.sub(
+            r"\s*[·|•,]\s*(?:hybrid|remote|on-site|onsite|vor ort)\b.*$",
+            "", location, flags=re.IGNORECASE,
+        ).strip() or None
+    return company_line.strip()[:255], location[:255] if location else None
 
 
 def _linkedin_work_mode(value: str) -> str | None:
