@@ -58,6 +58,12 @@ $automaticTrelloLabelNames = [
     'möglich',
     'kandidat nächste bewerbung',
 ];
+$trelloLabelHotkeys = [
+    'unterqualifiziert' => 'u',
+    'abweichender stack' => 'a',
+    'anderer stack' => 'a',
+    'uninteressant' => 'ü',
+];
 $trelloCardsById = [];
 $trelloError = null;
 $trelloMessage = null;
@@ -144,7 +150,7 @@ if ($missingSettings !== []) {
                 $trelloLists = trelloRequest(
                     'GET', 'boards/' . rawurlencode($trelloBoardApiId) . '/lists',
                     $trelloApiKey, $trelloApiToken,
-                    ['filter' => 'open', 'fields' => 'id,name,closed']
+                    ['fields' => 'id,name,closed']
                 );
                 $trelloLabels = trelloRequest(
                     'GET', 'boards/' . rawurlencode($trelloBoardApiId) . '/labels',
@@ -174,11 +180,35 @@ if ($missingSettings !== []) {
                         static fn ($card): bool => is_array($card)
                             && (empty($card['idBoard']) || (string) $card['idBoard'] === $trelloBoardApiId)
                     ));
-                    foreach ($trelloSearchResults as $trelloCard) {
+                    $trelloListNamesById = [];
+                    foreach ($trelloLists as $trelloList) {
+                        if (!empty($trelloList['id']) && isset($trelloList['name'])) {
+                            $trelloListNamesById[(string) $trelloList['id']] = (string) $trelloList['name'];
+                        }
+                    }
+                    foreach ($trelloSearchResults as &$trelloCard) {
+                        $listId = (string) ($trelloCard['idList'] ?? '');
+                        if ($listId === '' && !empty($trelloCard['id'])) {
+                            $cardDetails = trelloRequest(
+                                'GET', 'cards/' . rawurlencode((string) $trelloCard['id']),
+                                $trelloApiKey, $trelloApiToken,
+                                ['fields' => 'id,idBoard,idList']
+                            );
+                            $listId = (string) ($cardDetails['idList'] ?? '');
+                            $trelloCard['idList'] = $listId;
+                        }
+                        if ($listId === '' || !isset($trelloListNamesById[$listId])) {
+                            throw new RuntimeException(
+                                'Trello konnte für Karte „' . (string) ($trelloCard['name'] ?? $trelloCard['id'] ?? 'unbekannt')
+                                . '“ keine passende Board-Liste zuordnen (Listen-ID: ' . ($listId !== '' ? $listId : 'fehlt') . ').'
+                            );
+                        }
+                        $trelloCard['listName'] = $trelloListNamesById[$listId];
                         if (!empty($trelloCard['id'])) {
                             $trelloCardsById[(string) $trelloCard['id']] = $trelloCard;
                         }
                     }
+                    unset($trelloCard);
                 }
                 if (count($trelloSearchResults) === 1) {
                     $singleSearchCardId = (string) $trelloSearchResults[0]['id'];
@@ -344,7 +374,8 @@ if ($missingSettings !== []) {
                                     $trelloMessage = 'Der vorgesehene Kartentitel unterscheidet sich vom aktuellen Trello-Kartentitel. Bitte bestätige, ob er überschrieben werden soll.';
                                 } else {
                                 $cardDescription = trim((string) ($_POST['card_description'] ?? ''));
-                                $cardUpdates = [];
+                                // Linking a job means this is an active listing again.
+                                $cardUpdates = ['closed' => false];
                                 if ($titleDiffers) {
                                     $cardUpdates['name'] = $jobTitle;
                                 }
@@ -403,7 +434,7 @@ if ($missingSettings !== []) {
                                     'card_url' => trelloCardUrl($card),
                                 ]);
                                 if (isAjaxRequest()) {
-                                    sendJsonResponse(['success' => true, 'job_id' => $jobId, 'card_url' => trelloCardUrl($card), 'action' => 'linked']);
+                                    sendJsonResponse(['success' => true, 'job_id' => $jobId, 'card_url' => trelloCardUrl($card), 'action' => 'linked', 'attachment_warning' => $attachmentErrors > 0]);
                                 }
                                 header('Location: ?' . $query);
                                 exit;
@@ -641,6 +672,31 @@ function trelloCardUrl(array $card): string
     return (string) ($card['shortUrl'] ?? $card['url'] ?? '');
 }
 
+function trelloMatchPercent(string $query, string $cardName): int
+{
+    $normalize = static function (string $text): string {
+        $text = lowercase($text);
+        return trim(preg_replace('/[^\p{L}\p{N}]+/u', ' ', $text) ?? $text);
+    };
+    $queryWords = array_values(array_unique(array_filter(preg_split('/\s+/u', $normalize($query)) ?: [])));
+    $cardWords = array_fill_keys(array_filter(preg_split('/\s+/u', $normalize($cardName)) ?: []), true);
+    if ($queryWords === []) {
+        return 0;
+    }
+    $matches = 0;
+    foreach ($queryWords as $word) {
+        if (isset($cardWords[$word])) {
+            $matches++;
+        }
+    }
+    return (int) round(($matches / count($queryWords)) * 100);
+}
+
+function trelloMatchClass(int $percent): string
+{
+    return $percent >= 80 ? 'high' : ($percent >= 50 ? 'medium' : 'low');
+}
+
 function trelloCardBoardName(array $card, string $configuredBoardId, array $configuredBoard): string
 {
     if (!empty($card['board']['name'])) {
@@ -751,6 +807,10 @@ function normalizeTrelloListingUrl(string $url): string
         .pagination { justify-content: space-between; }
         .trello-assign { margin: .75rem 0; padding: .75rem; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: .4rem; }
         .trello-labels { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: .5rem 0; }
+        .trello-match { display: inline-block; margin-left: .5rem; padding: .05rem .45rem; border-radius: 999px; font-size: .82em; font-weight: 650; }
+        .trello-match.high { color: #155724; background: #d4edda; }
+        .trello-match.medium { color: #765900; background: #fff3cd; }
+        .trello-match.low { color: #842029; background: #f8d7da; }
     </style>
 </head>
 <body>
@@ -773,6 +833,7 @@ function normalizeTrelloListingUrl(string $url): string
             <section aria-labelledby="jobs-heading">
                 <h2 id="jobs-heading">Jobs ohne Trello-Zuordnung</h2>
                 <p id="unassigned-job-count" data-count="<?= $totalJobs ?>"><?= number_format($totalJobs, 0, ',', '.') ?> nicht zugeordnete Jobs</p>
+                <p class="publication-meta">Tastatur für den obersten sichtbaren Job: <kbd>d</kbd> löschen · <kbd>n</kbd> Karte in „Nicht mehr vorhanden“ erstellen · <kbd>u</kbd> unterqualifiziert · <kbd>a</kbd> abweichender Stack · <kbd>ü</kbd> uninteressant.</p>
                 <p id="ajax-status" class="status" role="status" hidden></p>
                 <?php if ($actionMessage !== null): ?>
                     <p class="status" role="status"><?= escape($actionMessage) ?></p>
@@ -823,12 +884,13 @@ function normalizeTrelloListingUrl(string $url): string
                         <?php endif; ?>
                     </p>
                 <?php endif; ?>
-                <form class="sort-form" method="get">
+                <form id="trello-search-form" class="sort-form" method="get"<?= $trelloSearch !== '' && $trelloReady ? ' data-trello-focus="' . (count($trelloSearchResults) === 0 ? 'create' : (count($trelloSearchResults) === 1 ? 'link' : 'multiple')) . '"' : '' ?>>
                     <label for="trello-search">Trello-Karten durchsuchen</label>
                     <input id="trello-search" name="trello_search" type="search" value="<?= escape($trelloSearch) ?>" placeholder="Suchtext eingeben">
                     <input type="hidden" name="platform" value="<?= escape($platform) ?>">
                     <input type="hidden" name="period" value="<?= escape($period) ?>">
                     <input type="hidden" name="sort" value="<?= escape($sort) ?>">
+                    <input type="hidden" name="page" value="<?= $pageNumber ?>">
                     <button type="submit" <?= !$trelloReady ? 'disabled' : '' ?>>Suchen</button>
                 </form>
                 <?php if ($trelloSearch !== '' && $trelloReady): ?>
@@ -836,16 +898,18 @@ function normalizeTrelloListingUrl(string $url): string
                         <p class="status success" role="status">Keine Einträge</p>
                     <?php elseif (count($trelloSearchResults) === 1): ?>
                         <?php $matchedCard = $trelloSearchResults[0]; $matchedCardUrl = trelloCardUrl($matchedCard); ?>
+                        <?php $matchPercent = trelloMatchPercent($trelloSearch, (string) ($matchedCard['name'] ?? '')); ?>
                         <p class="status" role="status">
-                            Ein Treffer: <?= escape((string) ($matchedCard['name'] ?? 'Unbenannte Karte')) ?>
+                            <strong><?= escape((string) ($matchedCard['name'] ?? 'Unbenannte Karte')) ?></strong>
+                            <span class="trello-match <?= trelloMatchClass($matchPercent) ?>"><?= $matchPercent ?> % Wortübereinstimmung</span>
+                            <br><?= escape((string) ($matchedCard['listName'] ?? 'unbekannte Liste')) ?>
                             · ID <code><?= escape((string) ($matchedCard['id'] ?? 'unbekannt')) ?></code>
-                            · Board: <?= escape(trelloCardBoardName($matchedCard, $trelloBoardApiId, $configuredBoard)) ?>
+                            <?php if (!empty($matchedCard['closed'])): ?> · archiviert<?php endif; ?>
                             <?php if ($matchedCardUrl !== ''): ?>
                                 · <a href="<?= escape($matchedCardUrl) ?>" target="_blank" rel="noopener noreferrer">Karte auf Trello öffnen ↗</a>
                             <?php else: ?>
                                 · Kein Kartenlink von Trello erhalten
                             <?php endif; ?>
-                            <?php if (!empty($matchedCard['closed'])): ?> · archiviert<?php endif; ?>
                             <br>Die Karten-ID wurde in die Felder „Kartenlink oder Karten-ID“ übernommen.
                         </p>
                     <?php else: ?>
@@ -853,14 +917,16 @@ function normalizeTrelloListingUrl(string $url): string
                         <ul>
                             <?php foreach ($trelloSearchResults as $matchedCard): ?>
                                 <?php $matchedCardUrl = trelloCardUrl($matchedCard); ?>
+                                <?php $matchPercent = trelloMatchPercent($trelloSearch, (string) ($matchedCard['name'] ?? '')); ?>
                                 <li>
                                     <?php if ($matchedCardUrl !== ''): ?>
-                                        <a href="<?= escape($matchedCardUrl) ?>" target="_blank" rel="noopener noreferrer"><?= escape((string) ($matchedCard['name'] ?? 'Unbenannte Karte')) ?> ↗</a>
+                                        <a href="<?= escape($matchedCardUrl) ?>" target="_blank" rel="noopener noreferrer"><strong><?= escape((string) ($matchedCard['name'] ?? 'Unbenannte Karte')) ?></strong> ↗</a>
                                     <?php else: ?>
-                                        <?= escape((string) ($matchedCard['name'] ?? 'Unbenannte Karte')) ?>
+                                        <strong><?= escape((string) ($matchedCard['name'] ?? 'Unbenannte Karte')) ?></strong>
                                     <?php endif; ?>
+                                    <span class="trello-match <?= trelloMatchClass($matchPercent) ?>"><?= $matchPercent ?> % Wortübereinstimmung</span>
+                                    <br><?= escape((string) ($matchedCard['listName'] ?? 'unbekannte Liste')) ?>
                                     · ID <code><?= escape((string) ($matchedCard['id'] ?? 'unbekannt')) ?></code>
-                                    · Board: <?= escape(trelloCardBoardName($matchedCard, $trelloBoardApiId, $configuredBoard)) ?>
                                     <?php if (!empty($matchedCard['closed'])): ?> · archiviert<?php endif; ?>
                                 </li>
                             <?php endforeach; ?>
@@ -903,7 +969,7 @@ function normalizeTrelloListingUrl(string $url): string
                     <p>Noch keine Jobs vorhanden.</p>
                 <?php else: ?>
                     <?php foreach ($jobs as $job): ?>
-                        <article class="job" data-job-id="<?= (int) $job['id'] ?>">
+                        <article class="job" data-job-id="<?= (int) $job['id'] ?>" data-trello-search="<?= escape(trim((string) $job['title'] . ' ' . (string) ($job['company_name'] ?? ''))) ?>">
                             <label><input class="job-select" form="bulk-delete-form" type="checkbox" name="job_ids[]" value="<?= (int) $job['id'] ?>"> Job auswählen</label>
                             <h2><?= escape($job['title']) ?></h2>
                             <p class="job-meta job-summary-meta">
@@ -974,9 +1040,9 @@ function normalizeTrelloListingUrl(string $url): string
                                     <input type="hidden" name="action" value="link_trello_card">
                                     <input type="hidden" name="job_id" value="<?= (int) $job['id'] ?>">
                                     <input type="hidden" name="trello_board_api_id" value="<?= escape($trelloBoardApiId) ?>">
-                                    <label>Kartenlink oder Karten-ID<input name="trello_card_id" required placeholder="https://trello.com/c/jMgjm9f6/…" value="<?= escape($singleSearchCardId) ?>"></label>
-                                    <label>Kartenbeschreibung (optional; wird bei Eingabe ersetzt)<textarea name="card_description" rows="8"></textarea></label>
+                                    <label>Kartenlink oder Karten-ID<input name="trello_card_id" data-submit-on-enter required placeholder="https://trello.com/c/jMgjm9f6/…" value="<?= escape($singleSearchCardId) ?>"></label>
                                     <button type="submit" <?= !$trelloReady ? 'disabled' : '' ?>>Zuordnen</button>
+                                    <label>Kartenbeschreibung (optional; wird bei Eingabe ersetzt)<textarea name="card_description" rows="8"></textarea></label>
                                 </form>
                                 <p class="publication-meta">Du kannst den sichtbaren Kartenlink einfügen. Der Teil nach `/c/` wird zur Suche verwendet.</p>
                                 <p class="publication-meta">Mehrere DB-Jobs dürfen derselben Trello-Karte zugeordnet werden.</p>
@@ -988,6 +1054,26 @@ function normalizeTrelloListingUrl(string $url): string
                                     <input type="hidden" name="action" value="create_trello_card">
                                     <input type="hidden" name="job_id" value="<?= (int) $job['id'] ?>">
                                     <input type="hidden" name="trello_board_api_id" value="<?= escape($trelloBoardApiId) ?>">
+                                    <fieldset>
+                                        <legend>Labels</legend>
+                                        <div class="trello-labels">
+                                            <?php foreach ($trelloLabels as $trelloLabel): ?>
+                                                <?php
+                                                $normalizedTrelloLabelName = lowercase(trim((string) $trelloLabel['name']));
+                                                $trelloLabelHotkey = $trelloLabelHotkeys[$normalizedTrelloLabelName] ?? null;
+                                                ?>
+                                                <?php if (!in_array($normalizedTrelloLabelName, $automaticTrelloLabelNames, true) || $trelloLabelHotkey !== null): ?>
+                                                    <label>
+                                                        <input type="checkbox" name="trello_label_ids[]" value="<?= escape((string) $trelloLabel['id']) ?>"<?= $trelloLabelHotkey !== null ? ' data-hotkey-label="' . escape($trelloLabelHotkey) . '"' : '' ?>>
+                                                        <?= escape((string) $trelloLabel['name']) ?>
+                                                    </label>
+                                                <?php endif; ?>
+                                            <?php endforeach; ?>
+                                        </div>
+                                    </fieldset>
+                                    <label for="card-description-<?= (int) $job['id'] ?>">Kartenbeschreibung</label>
+                                    <textarea id="card-description-<?= (int) $job['id'] ?>" name="card_description" rows="8"></textarea>
+                                    <button type="submit" <?= !$trelloReady || $trelloLists === [] ? 'disabled' : '' ?>>Karte erstellen und zuordnen</button>
                                     <label for="trello-list-<?= (int) $job['id'] ?>">Ziel-Liste</label>
                                     <select id="trello-list-<?= (int) $job['id'] ?>" name="trello_list_id" required>
                                         <?php foreach ($trelloLists as $trelloList): ?>
@@ -996,26 +1082,10 @@ function normalizeTrelloListingUrl(string $url): string
                                             <?php endif; ?>
                                         <?php endforeach; ?>
                                     </select>
-                                    <label for="card-description-<?= (int) $job['id'] ?>">Kartenbeschreibung</label>
-                                    <textarea id="card-description-<?= (int) $job['id'] ?>" name="card_description" rows="8"></textarea>
-                                    <fieldset>
-                                        <legend>Labels</legend>
-                                        <div class="trello-labels">
-                                            <?php foreach ($trelloLabels as $trelloLabel): ?>
-                                                <?php if (!in_array(lowercase(trim((string) $trelloLabel['name'])), $automaticTrelloLabelNames, true)): ?>
-                                                    <label>
-                                                        <input type="checkbox" name="trello_label_ids[]" value="<?= escape((string) $trelloLabel['id']) ?>">
-                                                        <?= escape((string) $trelloLabel['name']) ?>
-                                                    </label>
-                                                <?php endif; ?>
-                                            <?php endforeach; ?>
-                                        </div>
-                                    </fieldset>
-                                    <button type="submit" <?= !$trelloReady || $trelloLists === [] ? 'disabled' : '' ?>>Karte erstellen und zuordnen</button>
                                 </form>
                             </details>
 
-                            <form method="post" onsubmit="return confirm('Diesen Job und seine Anzeigenzuordnungen wirklich aus der Datenbank löschen?');">
+                            <form method="post" class="job-delete-form" onsubmit="return confirm('Diesen Job und seine Anzeigenzuordnungen wirklich aus der Datenbank löschen?');">
                                 <input type="hidden" name="action" value="delete_job">
                                 <input type="hidden" name="job_id" value="<?= (int) $job['id'] ?>">
                                 <button type="submit">Job aus der Datenbank löschen</button>
@@ -1045,6 +1115,61 @@ function normalizeTrelloListingUrl(string $url): string
         const jobCheckboxes = () => Array.from(document.querySelectorAll('.job-select'));
         const ajaxStatus = document.getElementById('ajax-status');
         const jobCount = document.getElementById('unassigned-job-count');
+
+        const trelloSearchForm = document.getElementById('trello-search-form');
+        const trelloSearchInput = document.getElementById('trello-search');
+        const pageUrl = new URL(window.location.href);
+        if (pageUrl.searchParams.has('trello_search') || !document.querySelector('[data-trello-search]')) {
+            const savedActionNotice = sessionStorage.getItem('trello-action-notice');
+            if (savedActionNotice) {
+                sessionStorage.removeItem('trello-action-notice');
+                try {
+                    const notice = JSON.parse(savedActionNotice);
+                    showStatus(notice.message, false, notice.card_url || '');
+                } catch (error) {
+                    sessionStorage.removeItem('trello-action-notice');
+                }
+            }
+        }
+        const firstJobSearch = document.querySelector('[data-trello-search]')?.dataset.trelloSearch?.trim();
+        if (trelloSearchForm && trelloSearchInput && firstJobSearch && !new URLSearchParams(window.location.search).has('trello_search')) {
+            trelloSearchInput.value = firstJobSearch;
+            trelloSearchForm.requestSubmit();
+        }
+
+        const trelloFocusAction = trelloSearchForm?.dataset.trelloFocus;
+        if (trelloFocusAction) {
+            const actionInput = document.querySelector(`.job input[name="action"][value="${trelloFocusAction === 'create' ? 'create_trello_card' : 'link_trello_card'}"]`);
+            const actionForm = actionInput?.closest('form');
+            const actionDetails = actionForm?.closest('details');
+            if (actionForm && actionDetails) {
+                actionDetails.open = true;
+                if (trelloFocusAction === 'create') {
+                    const listingLink = document.querySelector('.job .publication a[href]');
+                    if (listingLink) {
+                        window.open(listingLink.href, '_blank', 'noopener,noreferrer');
+                    }
+                }
+                if (trelloFocusAction === 'create') {
+                    actionForm.querySelector('textarea[name="card_description"]')?.focus();
+                } else if (trelloFocusAction === 'link') {
+                    actionForm.querySelector('button[type="submit"]')?.focus();
+                }
+            }
+        }
+
+        function searchNextJob() {
+            if (!trelloSearchForm || !trelloSearchInput) return;
+            const nextJobSearch = document.querySelector('[data-trello-search]')?.dataset.trelloSearch?.trim();
+            if (nextJobSearch) {
+                trelloSearchInput.value = nextJobSearch;
+                trelloSearchForm.requestSubmit();
+                return;
+            }
+            const nextUrl = new URL(window.location.href);
+            nextUrl.searchParams.delete('trello_search');
+            window.location.assign(nextUrl);
+        }
 
         function setJobCount(delta) {
             const count = Math.max(0, Number(jobCount.dataset.count || 0) + delta);
@@ -1079,6 +1204,62 @@ function normalizeTrelloListingUrl(string $url): string
                 event.stopImmediatePropagation();
                 alert('Wähle zuerst mindestens einen Job aus.');
             }
+        });
+
+        document.querySelectorAll('[data-submit-on-enter]').forEach((input) => {
+            input.addEventListener('keydown', (event) => {
+                if (event.key !== 'Enter' || event.isComposing) return;
+                event.preventDefault();
+                const form = input.closest('form');
+                const submitButton = form?.querySelector('button[type="submit"]');
+                if (form && submitButton && !submitButton.disabled) form.requestSubmit(submitButton);
+            });
+        });
+
+        document.addEventListener('keydown', (event) => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
+            const target = event.target;
+            const key = event.key.toLowerCase();
+            if (!['d', 'n', 'u', 'a', 'ü'].includes(key)) return;
+            if (target instanceof Element && (
+                target.closest('input, textarea, [contenteditable="true"]')
+                || (target.closest('select') && !['u', 'a', 'ü'].includes(key))
+            )) return;
+
+            const firstJob = document.querySelector('.job');
+            if (!firstJob) return;
+            event.preventDefault();
+            if (['u', 'a', 'ü'].includes(key)) {
+                const hotkeyCheckbox = firstJob.querySelector(`[data-hotkey-label="${key}"]`);
+                if (!hotkeyCheckbox) {
+                    showStatus(`Für „${key}“ wurde kein passendes Trello-Label gefunden.`, true);
+                    return;
+                }
+                hotkeyCheckbox.checked = !hotkeyCheckbox.checked;
+                hotkeyCheckbox.closest('details')?.setAttribute('open', '');
+                showStatus(`Label „${hotkeyCheckbox.closest('label')?.textContent.trim()}“ ${hotkeyCheckbox.checked ? 'aktiviert' : 'deaktiviert'}.`);
+                return;
+            }
+            if (key === 'd') {
+                firstJob.querySelector('.job-delete-form')?.requestSubmit();
+                return;
+            }
+
+            const createForm = firstJob.querySelector('form input[name="action"][value="create_trello_card"]')?.closest('form');
+            const listSelect = createForm?.querySelector('select[name="trello_list_id"]');
+            const targetList = Array.from(listSelect?.options ?? []).find((option) =>
+                option.textContent.trim().toLocaleLowerCase('de-DE') === 'nicht mehr vorhanden'
+            );
+            if (!createForm || !listSelect || !targetList) {
+                showStatus('Die offene Trello-Liste „Nicht mehr vorhanden“ wurde nicht gefunden.', true);
+                return;
+            }
+            if (createForm.querySelector('button[type="submit"]')?.disabled) {
+                showStatus('Die Trello-Karte kann gerade nicht erstellt werden.', true);
+                return;
+            }
+            listSelect.value = targetList.value;
+            createForm.requestSubmit();
         });
 
         document.querySelectorAll('.job form, #bulk-delete-form').forEach((form) => {
@@ -1121,20 +1302,27 @@ function normalizeTrelloListingUrl(string $url): string
                         summary.replaceChildren(document.createTextNode(result.company || 'Unternehmen unbekannt'));
                         if (result.location) summary.append(document.createTextNode(` · ${result.location}`));
                         if (result.work_mode) summary.append(document.createTextNode(` · ${result.work_mode}`));
+                        article.dataset.trelloSearch = `${result.title} ${result.company || ''}`.trim();
                         article.querySelector('details').open = false;
                         showStatus('Jobdaten gespeichert.');
+                        if (trelloSearchForm && trelloSearchInput) {
+                            trelloSearchInput.value = article.dataset.trelloSearch;
+                            trelloSearchForm.requestSubmit();
+                        }
                     } else if (result.deleted !== undefined) {
                         submittedJobIds.forEach((jobId) => document.querySelector(`.job[data-job-id="${CSS.escape(jobId)}"]`)?.remove());
                         setJobCount(-result.deleted);
                         if (selectAllJobs) selectAllJobs.checked = false;
                         showStatus(`${result.deleted} Job(s) gelöscht.`);
+                        searchNextJob();
                     } else if (result.action === 'linked' || result.action === 'created') {
                         form.closest('.job')?.remove();
                         setJobCount(-1);
                         const message = result.action === 'created'
                             ? (result.attachment_warning ? 'Trello-Karte erstellt und Job zugeordnet. Ein Anzeigen-Link konnte nicht angehängt werden.' : 'Trello-Karte erstellt und Job zugeordnet.')
-                            : 'Job wurde einer Trello-Karte zugeordnet.';
-                        showStatus(message, false, result.card_url || '');
+                            : (result.attachment_warning ? 'Job zugeordnet. Ein Anzeigen-Link konnte nicht angehängt werden.' : 'Job wurde einer Trello-Karte zugeordnet.');
+                        sessionStorage.setItem('trello-action-notice', JSON.stringify({ message, card_url: result.card_url || '' }));
+                        searchNextJob();
                     }
                 } catch (error) {
                     showStatus(error.message || 'Die Aktion ist fehlgeschlagen.', true);
