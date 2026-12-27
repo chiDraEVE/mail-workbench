@@ -98,6 +98,17 @@ class EmailJobProcessor:
                     (normalized_url, candidate.url),
                 )
                 existing = cursor.fetchone()
+                candidate_external_id = external_job_id(candidate.url)
+                if existing is None and candidate.platform.casefold() == "linkedin" and candidate_external_id:
+                    # Older rows may still carry LinkedIn's former /comm/jobs/view/ path
+                    # in normalized_url. The stable listing ID bridges both URL shapes.
+                    cursor.execute(
+                        """SELECT id, job_id FROM job_publications
+                           WHERE platform=%s AND external_id=%s
+                           ORDER BY id LIMIT 1""",
+                        (candidate.platform, candidate_external_id),
+                    )
+                    existing = cursor.fetchone()
                 if existing is None:
                     # Backfill old rows when their publication is seen again.
                     cursor.execute(
@@ -124,7 +135,7 @@ class EmailJobProcessor:
                                last_seen_at=CURRENT_TIMESTAMP
                            WHERE id=%s""",
                         (stored_url != candidate.url, stored_url, normalized_url,
-                         external_job_id(candidate.url), publication_id),
+                         candidate_external_id, publication_id),
                     )
                     if job_id is not None:
                         if candidate.platform.casefold() == "linkedin":

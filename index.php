@@ -114,7 +114,10 @@ if ($missingSettings !== []) {
         $databaseConnected = true;
 
         $requestedAction = $_POST['action'] ?? '';
-        $isTrelloAction = in_array($requestedAction, ['link_trello_card', 'create_trello_card'], true);
+        $isTrelloAction = in_array($requestedAction, [
+            'link_trello_card', 'create_trello_card', 'manage_trello_card',
+            'get_trello_card_attachments', 'merge_trello_cards',
+        ], true);
         if (isAjaxRequest() && $isTrelloAction) {
             $trelloBoardApiId = trim((string) ($_POST['trello_board_api_id'] ?? ''));
             $trelloReady = $trelloBoardApiId !== ''
@@ -122,6 +125,22 @@ if ($missingSettings !== []) {
                 && $trelloApiToken !== null && trim($trelloApiToken) !== '';
             if (!$trelloReady) {
                 $trelloError = 'Trello-Einstellungen oder Board-Kennung fehlen.';
+            } else {
+                try {
+                    $trelloLists = trelloRequest(
+                        'GET', 'boards/' . rawurlencode($trelloBoardApiId) . '/lists',
+                        $trelloApiKey, $trelloApiToken,
+                        ['fields' => 'id,name,closed']
+                    );
+                    $trelloLabels = trelloRequest(
+                        'GET', 'boards/' . rawurlencode($trelloBoardApiId) . '/labels',
+                        $trelloApiKey, $trelloApiToken,
+                        ['limit' => 1000, 'fields' => 'id,name,color']
+                    );
+                } catch (RuntimeException $exception) {
+                    $trelloError = $exception->getMessage();
+                    $trelloReady = false;
+                }
             }
         } elseif (!isAjaxRequest()) {
         $missingTrelloSettings = [];
@@ -221,6 +240,198 @@ if ($missingSettings !== []) {
             }
         }
 
+        }
+
+        if (isAjaxRequest() && $requestedAction === 'merge_trello_cards') {
+            try {
+                if (!$trelloReady) {
+                    throw new RuntimeException($trelloError ?? 'Die Trello-API ist nicht verfügbar.');
+                }
+                $sourceCardId = trim((string) ($_POST['source_card_id'] ?? ''));
+                $targetCardId = trim((string) ($_POST['target_card_id'] ?? ''));
+                if ($sourceCardId === '' || $targetCardId === '' || $sourceCardId === $targetCardId) {
+                    throw new RuntimeException('Bitte ziehe eine andere Karte auf die Zielkarte.');
+                }
+                $sourceCard = trelloRequest(
+                    'GET', 'cards/' . rawurlencode($sourceCardId),
+                    $trelloApiKey, $trelloApiToken,
+                    ['fields' => 'id,idBoard,name']
+                );
+                $targetCard = trelloRequest(
+                    'GET', 'cards/' . rawurlencode($targetCardId),
+                    $trelloApiKey, $trelloApiToken,
+                    ['fields' => 'id,idBoard,name']
+                );
+                if (($sourceCard['idBoard'] ?? '') !== $trelloBoardApiId
+                    || ($targetCard['idBoard'] ?? '') !== $trelloBoardApiId) {
+                    throw new RuntimeException('Beide Karten müssen zum konfigurierten Job-Board gehören.');
+                }
+                $sourceAttachments = trelloRequest(
+                    'GET', 'cards/' . rawurlencode($sourceCardId) . '/attachments',
+                    $trelloApiKey, $trelloApiToken,
+                    ['fields' => 'id,name,url,date,isUpload']
+                );
+                $targetAttachments = trelloRequest(
+                    'GET', 'cards/' . rawurlencode($targetCardId) . '/attachments',
+                    $trelloApiKey, $trelloApiToken,
+                    ['fields' => 'id,name,url,date']
+                );
+                $targetAttachmentUrls = [];
+                foreach ($targetAttachments as $attachment) {
+                    $normalizedUrl = normalizeTrelloListingUrl((string) ($attachment['url'] ?? ''));
+                    if ($normalizedUrl !== '') {
+                        $targetAttachmentUrls[$normalizedUrl] = true;
+                    }
+                }
+                $attachmentsCopied = 0;
+                $attachmentsSkipped = 0;
+                foreach ($sourceAttachments as $attachment) {
+                    if (!empty($attachment['isUpload'])) {
+                        throw new RuntimeException('Die Quellkarte enthält eine hochgeladene Datei. Sie wurde nicht gelöscht, da dieser Anhang nicht sicher als Link kopiert werden kann.');
+                    }
+                    $attachmentUrl = trim((string) ($attachment['url'] ?? ''));
+                    $normalizedUrl = normalizeTrelloListingUrl($attachmentUrl);
+                    if ($attachmentUrl === '' || $normalizedUrl === '') {
+                        throw new RuntimeException('Ein Anhang ohne übertragbare URL wurde gefunden. Die Quellkarte blieb erhalten.');
+                    }
+                    if (isset($targetAttachmentUrls[$normalizedUrl])) {
+                        $attachmentsSkipped++;
+                        continue;
+                    }
+                    $attachmentParameters = ['url' => $attachmentUrl];
+                    if (!empty($attachment['name'])) {
+                        $attachmentParameters['name'] = (string) $attachment['name'];
+                    }
+                    trelloRequest(
+                        'POST', 'cards/' . rawurlencode($targetCardId) . '/attachments',
+                        $trelloApiKey, $trelloApiToken,
+                        $attachmentParameters
+                    );
+                    $targetAttachmentUrls[$normalizedUrl] = true;
+                    $attachmentsCopied++;
+                }
+
+                $updateMappings = $connection->prepare(
+                    'UPDATE job_trello_cards
+                     SET trello_card_id=:target_id
+                     WHERE trello_board_id=:board_id AND trello_card_id=:source_id'
+                );
+                $updateMappings->execute([
+                    ':target_id' => $targetCardId,
+                    ':board_id' => $trelloBoardApiId,
+                    ':source_id' => $sourceCardId,
+                ]);
+                trelloRequest(
+                    'DELETE', 'cards/' . rawurlencode($sourceCardId),
+                    $trelloApiKey, $trelloApiToken
+                );
+                sendJsonResponse([
+                    'success' => true,
+                    'attachments_copied' => $attachmentsCopied,
+                    'attachments_skipped' => $attachmentsSkipped,
+                    'source_name' => (string) ($sourceCard['name'] ?? ''),
+                    'target_name' => (string) ($targetCard['name'] ?? ''),
+                ]);
+            } catch (RuntimeException $exception) {
+                sendJsonResponse(['success' => false, 'message' => $exception->getMessage()], 422);
+            } catch (PDOException $exception) {
+                sendJsonResponse(['success' => false, 'message' => 'Die Job-Zuordnung konnte beim Zusammenführen nicht aktualisiert werden. Die Quellkarte wurde nicht gelöscht.'], 503);
+            }
+        }
+
+        if (isAjaxRequest() && $requestedAction === 'get_trello_card_attachments') {
+            try {
+                if (!$trelloReady) {
+                    throw new RuntimeException($trelloError ?? 'Die Trello-API ist nicht verfügbar.');
+                }
+                $cardId = trim((string) ($_POST['card_id'] ?? ''));
+                if ($cardId === '') {
+                    throw new RuntimeException('Die Trello-Karten-ID fehlt.');
+                }
+                $card = trelloRequest(
+                    'GET', 'cards/' . rawurlencode($cardId),
+                    $trelloApiKey, $trelloApiToken,
+                    ['fields' => 'id,idBoard']
+                );
+                if (($card['idBoard'] ?? '') !== $trelloBoardApiId) {
+                    throw new RuntimeException('Die Karte gehört nicht zum konfigurierten Job-Board.');
+                }
+                $attachments = trelloRequest(
+                    'GET', 'cards/' . rawurlencode($cardId) . '/attachments',
+                    $trelloApiKey, $trelloApiToken,
+                    ['fields' => 'id,name,url,date']
+                );
+                sendJsonResponse(['success' => true, 'attachments' => $attachments]);
+            } catch (RuntimeException $exception) {
+                sendJsonResponse(['success' => false, 'message' => $exception->getMessage()], 422);
+            }
+        }
+
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && $requestedAction === 'manage_trello_card') {
+            try {
+                if (!$trelloReady) {
+                    throw new RuntimeException($trelloError ?? 'Die Trello-API ist nicht verfügbar.');
+                }
+                $cardId = trim((string) ($_POST['card_id'] ?? ''));
+                $cardOperation = trim((string) ($_POST['card_operation'] ?? ''));
+                if ($cardId === '') {
+                    throw new RuntimeException('Die Trello-Karten-ID fehlt.');
+                }
+                $card = trelloRequest(
+                    'GET', 'cards/' . rawurlencode($cardId),
+                    $trelloApiKey, $trelloApiToken,
+                    ['fields' => 'id,idBoard,closed,name']
+                );
+                if (($card['idBoard'] ?? '') !== $trelloBoardApiId) {
+                    throw new RuntimeException('Die Karte gehört nicht zum konfigurierten Job-Board.');
+                }
+                if ($cardOperation === 'move') {
+                    $targetListId = trim((string) ($_POST['target_list_id'] ?? ''));
+                    $targetList = null;
+                    foreach ($trelloLists as $trelloList) {
+                        if ((string) ($trelloList['id'] ?? '') === $targetListId && empty($trelloList['closed'])) {
+                            $targetList = $trelloList;
+                            break;
+                        }
+                    }
+                    if ($targetList === null) {
+                        throw new RuntimeException('Die ausgewählte Ziel-Liste ist nicht verfügbar.');
+                    }
+                    trelloRequest(
+                        'PUT', 'cards/' . rawurlencode($cardId),
+                        $trelloApiKey, $trelloApiToken,
+                        ['idList' => $targetListId, 'closed' => false]
+                    );
+                    $cardNotice = 'moved';
+                } elseif ($cardOperation === 'archive' || $cardOperation === 'restore') {
+                    trelloRequest(
+                        'PUT', 'cards/' . rawurlencode($cardId),
+                        $trelloApiKey, $trelloApiToken,
+                        ['closed' => $cardOperation === 'archive']
+                    );
+                    $cardNotice = $cardOperation === 'archive' ? 'archived' : 'restored';
+                } elseif ($cardOperation === 'delete') {
+                    trelloRequest(
+                        'DELETE', 'cards/' . rawurlencode($cardId),
+                        $trelloApiKey, $trelloApiToken
+                    );
+                    $cardNotice = 'deleted';
+                } else {
+                    throw new RuntimeException('Unbekannte Trello-Aktion.');
+                }
+                header('Location: ?' . http_build_query([
+                    'trello_search' => $trelloSearch,
+                    'platform' => $platform,
+                    'period' => $period,
+                    'sort' => $sort,
+                    'page' => $pageNumber,
+                    'trello_notice' => $cardNotice,
+                    'card_name' => (string) ($card['name'] ?? ''),
+                ]));
+                exit;
+            } catch (RuntimeException $exception) {
+                $trelloMessage = $exception->getMessage();
+            }
         }
 
         if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($requestedAction, ['delete_job', 'delete_jobs'], true)) {
@@ -465,6 +676,35 @@ if ($missingSettings !== []) {
                         $trelloMessage = 'Bitte wähle eine gültige offene Trello-Liste.';
                     } else {
                         try {
+                            $listNameById = [];
+                            foreach ($trelloLists as $trelloList) {
+                                if (!empty($trelloList['id']) && isset($trelloList['name'])) {
+                                    $listNameById[(string) $trelloList['id']] = lowercase(trim((string) $trelloList['name']));
+                                }
+                            }
+                            $selectedListName = $listNameById[$listId] ?? null;
+                            if ($selectedListName === null) {
+                                throw new RuntimeException('Die ausgewählte Trello-Liste wurde auf dem Board nicht gefunden.');
+                            }
+                            $labelNameForList = [
+                                'abweichender stack' => 'abweichender stack',
+                                'unterqualifiziert' => 'unterqualifiziert',
+                                'uninteressant' => 'uninteressant',
+                            ][$selectedListName] ?? null;
+                            if ($labelNameForList !== null) {
+                                $matchingLabelId = null;
+                                foreach ($trelloLabels as $trelloLabel) {
+                                    if (lowercase(trim((string) ($trelloLabel['name'] ?? ''))) === $labelNameForList) {
+                                        $matchingLabelId = (string) ($trelloLabel['id'] ?? '');
+                                        break;
+                                    }
+                                }
+                                if ($matchingLabelId === null || $matchingLabelId === '') {
+                                    throw new RuntimeException('Das Trello-Label „' . $labelNameForList . '“ wurde auf dem Board nicht gefunden.');
+                                }
+                                $labelIds[] = $matchingLabelId;
+                                $labelIds = array_values(array_unique($labelIds));
+                            }
                             $jobStatement = $connection->prepare(
                                 'SELECT j.title, c.name AS company_name, j.location
                                  FROM jobs AS j
@@ -672,24 +912,62 @@ function trelloCardUrl(array $card): string
     return (string) ($card['shortUrl'] ?? $card['url'] ?? '');
 }
 
-function trelloMatchPercent(string $query, string $cardName): int
+function trelloMatchBreakdown(string $query, string $cardName): array
 {
     $normalize = static function (string $text): string {
         $text = lowercase($text);
         return trim(preg_replace('/[^\p{L}\p{N}]+/u', ' ', $text) ?? $text);
     };
-    $queryWords = array_values(array_unique(array_filter(preg_split('/\s+/u', $normalize($query)) ?: [])));
-    $cardWords = array_fill_keys(array_filter(preg_split('/\s+/u', $normalize($cardName)) ?: []), true);
-    if ($queryWords === []) {
-        return 0;
+    $normalizedQuery = $normalize($query);
+    $normalizedCardName = $normalize($cardName);
+    $queryWords = array_values(array_unique(array_filter(preg_split('/\s+/u', $normalizedQuery) ?: [])));
+    $cardWordList = array_values(array_unique(array_filter(preg_split('/\s+/u', $normalizedCardName) ?: [])));
+    if ($queryWords === [] && $cardWordList === []) {
+        return ['average' => 0, 'words' => 0, 'characters' => 0, 'deviation' => 0];
     }
-    $matches = 0;
-    foreach ($queryWords as $word) {
-        if (isset($cardWords[$word])) {
-            $matches++;
+    if ($queryWords === [] || $cardWordList === []) {
+        return ['average' => 0, 'words' => 0, 'characters' => 0, 'deviation' => 0];
+    }
+
+    $queryWordSet = array_fill_keys($queryWords, true);
+    $cardWords = array_fill_keys($cardWordList, true);
+    $sharedWords = count(array_intersect_key($queryWordSet, $cardWords));
+    $wordSimilarity = (int) round(($sharedWords / max(count($queryWords), count($cardWordList))) * 100);
+
+    $queryCharacters = preg_split('//u', str_replace(' ', '', $normalizedQuery), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    $cardCharacters = preg_split('//u', str_replace(' ', '', $normalizedCardName), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    $queryLength = count($queryCharacters);
+    $cardLength = count($cardCharacters);
+    $maxLength = max($queryLength, $cardLength);
+    if ($maxLength === 0) {
+        $characterSimilarity = 100;
+    } else {
+        $previousRow = range(0, $cardLength);
+        for ($queryIndex = 1; $queryIndex <= $queryLength; $queryIndex++) {
+            $currentRow = [$queryIndex];
+            for ($cardIndex = 1; $cardIndex <= $cardLength; $cardIndex++) {
+                $substitutionCost = $queryCharacters[$queryIndex - 1] === $cardCharacters[$cardIndex - 1] ? 0 : 1;
+                $currentRow[$cardIndex] = min(
+                    $currentRow[$cardIndex - 1] + 1,
+                    $previousRow[$cardIndex] + 1,
+                    $previousRow[$cardIndex - 1] + $substitutionCost
+                );
+            }
+            $previousRow = $currentRow;
         }
+        $characterSimilarity = (int) round((($maxLength - $previousRow[$cardLength]) / $maxLength) * 100);
     }
-    return (int) round(($matches / count($queryWords)) * 100);
+
+    $unmatchedWordCount = count(array_diff_key($queryWordSet, $cardWords))
+        + count(array_diff_key($cardWords, $queryWordSet));
+    $deviationSimilarity = (int) round(100 / (1 + $unmatchedWordCount));
+
+    return [
+        'average' => (int) round(($wordSimilarity + $characterSimilarity + $deviationSimilarity) / 3),
+        'words' => $wordSimilarity,
+        'characters' => $characterSimilarity,
+        'deviation' => $deviationSimilarity,
+    ];
 }
 
 function trelloMatchClass(int $percent): string
@@ -745,6 +1023,9 @@ function trelloRequest(
         throw new RuntimeException('Trello antwortete mit HTTP ' . $status . '.');
     }
     $data = json_decode((string) $responseBody, true);
+    if (strtoupper($method) === 'DELETE' && !is_array($data)) {
+        return [];
+    }
     if (!is_array($data)) {
         throw new RuntimeException('Trello lieferte keine gültige JSON-Antwort.');
     }
@@ -769,7 +1050,8 @@ function normalizeTrelloListingUrl(string $url): string
     $bareHost = preg_replace('/^www\./i', '', $host) ?? $host;
     if (($bareHost === 'linkedin.com' || str_ends_with($bareHost, '.linkedin.com'))
         && preg_match('~/(?:comm/)?jobs/view/[^/]+/?$~', $path)) {
-        $path = rtrim($path, '/');
+        $path = preg_replace('~^/comm(?=/jobs/view/)~i', '', $path) ?? $path;
+        $path = rtrim($path, '/') . '/';
         $query = [];
     }
     foreach (array_keys($query) as $key) {
@@ -811,6 +1093,31 @@ function normalizeTrelloListingUrl(string $url): string
         .trello-match.high { color: #155724; background: #d4edda; }
         .trello-match.medium { color: #765900; background: #fff3cd; }
         .trello-match.low { color: #842029; background: #f8d7da; }
+        .trello-results-wide { position: relative; left: 50%; width: min(96vw, 110rem); transform: translateX(-50%); }
+        .trello-card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 30rem), 1fr)); gap: 1rem; }
+        .trello-result-card { min-width: 0; padding: 1rem; border: 1px solid color-mix(in srgb, currentColor 28%, transparent); border-radius: .65rem; }
+        .trello-result-card[draggable="true"] { cursor: grab; }
+        .trello-result-card.is-dragging { opacity: .5; }
+        .trello-result-card.is-drop-target { outline: 3px solid #2b8a3e; outline-offset: 2px; }
+        .trello-result-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem 1rem; }
+        .trello-drag-handle { display: inline-flex; align-items: center; gap: .35rem; padding: .2rem .5rem; border: 1px dashed color-mix(in srgb, currentColor 45%, transparent); border-radius: .35rem; cursor: grab; user-select: none; }
+        .trello-drag-handle:active { cursor: grabbing; }
+        .trello-similarity-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .5rem; margin: .85rem 0; }
+        .trello-similarity-cell { padding: .6rem; border-radius: .45rem; background: color-mix(in srgb, currentColor 7%, transparent); }
+        .trello-similarity-cell span, .trello-similarity-cell strong { display: block; }
+        .trello-similarity-cell span { font-size: .82rem; color: GrayText; }
+        .trello-similarity-cell strong { font-size: 1.15rem; }
+        .trello-similarity-cell.average { background: #e8f2ff; border: 2px solid #3976b9; }
+        .trello-similarity-cell.average strong { font-size: 1.35rem; font-weight: 800; }
+        .trello-metric-score { display: inline-block !important; width: fit-content; padding: 0 .35rem; border-radius: .3rem; }
+        .trello-metric-score.high { color: #155724; background: #d4edda; }
+        .trello-metric-score.medium { color: #765900; background: #fff3cd; }
+        .trello-metric-score.low { color: #842029; background: #f8d7da; }
+        .trello-card-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .55rem; margin-top: .8rem; }
+        .trello-card-controls label { display: grid; gap: .15rem; }
+        .trello-attachments { margin-top: .75rem; }
+        .trello-attachment-list { overflow-wrap: anywhere; }
+        @media (max-width: 42rem) { .trello-similarity-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     </style>
 </head>
 <body>
@@ -833,7 +1140,7 @@ function normalizeTrelloListingUrl(string $url): string
             <section aria-labelledby="jobs-heading">
                 <h2 id="jobs-heading">Jobs ohne Trello-Zuordnung</h2>
                 <p id="unassigned-job-count" data-count="<?= $totalJobs ?>"><?= number_format($totalJobs, 0, ',', '.') ?> nicht zugeordnete Jobs</p>
-                <p class="publication-meta">Tastatur für den obersten sichtbaren Job: <kbd>d</kbd> löschen · <kbd>n</kbd> Karte in „Nicht mehr vorhanden“ erstellen · <kbd>u</kbd> unterqualifiziert · <kbd>a</kbd> abweichender Stack · <kbd>ü</kbd> uninteressant.</p>
+                <p class="publication-meta">Tastatur für den obersten sichtbaren Job: <kbd>d</kbd> löschen · <kbd>n</kbd> Karte in „Nicht mehr vorhanden“ erstellen · <kbd>a</kbd> Karte in „Abweichender Stack“ erstellen · <kbd>u</kbd> Karte in „Unterqualifiziert“ erstellen · <kbd>ü</kbd> Karte in „Uninteressant“ erstellen.</p>
                 <p id="ajax-status" class="status" role="status" hidden></p>
                 <?php if ($actionMessage !== null): ?>
                     <p class="status" role="status"><?= escape($actionMessage) ?></p>
@@ -846,6 +1153,17 @@ function normalizeTrelloListingUrl(string $url): string
                 <?php endif; ?>
                 <?php if ($trelloMessage !== null): ?>
                     <p class="status" role="status"><?= escape($trelloMessage) ?></p>
+                <?php endif; ?>
+                <?php
+                $cardNoticeText = [
+                    'moved' => 'Trello-Karte wurde in die ausgewählte Liste verschoben.',
+                    'archived' => 'Trello-Karte wurde archiviert.',
+                    'restored' => 'Trello-Karte wurde wiederhergestellt.',
+                    'deleted' => 'Trello-Karte wurde endgültig gelöscht.',
+                ][(string) ($_GET['trello_notice'] ?? '')] ?? null;
+                ?>
+                <?php if ($cardNoticeText !== null): ?>
+                    <p class="status" role="status"><?= escape($cardNoticeText) ?><?php if (!empty($_GET['card_name']) && is_string($_GET['card_name'])): ?> <strong><?= escape($_GET['card_name']) ?></strong><?php endif; ?></p>
                 <?php endif; ?>
                 <?php if ($titleOverrideConfirmation !== null): ?>
                     <form method="post" class="status">
@@ -896,41 +1214,70 @@ function normalizeTrelloListingUrl(string $url): string
                 <?php if ($trelloSearch !== '' && $trelloReady): ?>
                     <?php if ($trelloSearchResults === []): ?>
                         <p class="status success" role="status">Keine Einträge</p>
-                    <?php elseif (count($trelloSearchResults) === 1): ?>
-                        <?php $matchedCard = $trelloSearchResults[0]; $matchedCardUrl = trelloCardUrl($matchedCard); ?>
-                        <?php $matchPercent = trelloMatchPercent($trelloSearch, (string) ($matchedCard['name'] ?? '')); ?>
-                        <p class="status" role="status">
-                            <strong><?= escape((string) ($matchedCard['name'] ?? 'Unbenannte Karte')) ?></strong>
-                            <span class="trello-match <?= trelloMatchClass($matchPercent) ?>"><?= $matchPercent ?> % Wortübereinstimmung</span>
-                            <br><?= escape((string) ($matchedCard['listName'] ?? 'unbekannte Liste')) ?>
-                            · ID <code><?= escape((string) ($matchedCard['id'] ?? 'unbekannt')) ?></code>
-                            <?php if (!empty($matchedCard['closed'])): ?> · archiviert<?php endif; ?>
-                            <?php if ($matchedCardUrl !== ''): ?>
-                                · <a href="<?= escape($matchedCardUrl) ?>" target="_blank" rel="noopener noreferrer">Karte auf Trello öffnen ↗</a>
-                            <?php else: ?>
-                                · Kein Kartenlink von Trello erhalten
-                            <?php endif; ?>
-                            <br>Die Karten-ID wurde in die Felder „Kartenlink oder Karten-ID“ übernommen.
-                        </p>
                     <?php else: ?>
-                        <p class="status" role="status"><?= count($trelloSearchResults) ?> Treffer. Öffne die passenden Karten direkt auf Trello:</p>
-                        <ul>
+                        <p class="status" role="status"><?= count($trelloSearchResults) ?> Treffer für „<?= escape($trelloSearch) ?>“.</p>
+                        <p class="publication-meta">Zusammenführen: Ziehe eine Quellkarte auf eine Zielkarte. Einmalige Anhänge werden übertragen; danach wird die Quellkarte gelöscht. Beschreibung, Liste und Labels der Zielkarte bleiben erhalten.</p>
+                        <div class="trello-results-wide">
+                            <div class="trello-card-grid">
                             <?php foreach ($trelloSearchResults as $matchedCard): ?>
                                 <?php $matchedCardUrl = trelloCardUrl($matchedCard); ?>
-                                <?php $matchPercent = trelloMatchPercent($trelloSearch, (string) ($matchedCard['name'] ?? '')); ?>
-                                <li>
+                                <?php $match = trelloMatchBreakdown($trelloSearch, (string) ($matchedCard['name'] ?? '')); ?>
+                                <article class="trello-result-card" draggable="true" data-trello-card-id="<?= escape((string) ($matchedCard['id'] ?? '')) ?>" data-board-id="<?= escape($trelloBoardApiId) ?>">
+                                    <header class="trello-result-heading">
+                                    <span class="trello-drag-handle" title="Von hier auf eine andere Trello-Karte ziehen">⠿ Karte ziehen</span>
                                     <?php if ($matchedCardUrl !== ''): ?>
                                         <a href="<?= escape($matchedCardUrl) ?>" target="_blank" rel="noopener noreferrer"><strong><?= escape((string) ($matchedCard['name'] ?? 'Unbenannte Karte')) ?></strong> ↗</a>
                                     <?php else: ?>
                                         <strong><?= escape((string) ($matchedCard['name'] ?? 'Unbenannte Karte')) ?></strong>
                                     <?php endif; ?>
-                                    <span class="trello-match <?= trelloMatchClass($matchPercent) ?>"><?= $matchPercent ?> % Wortübereinstimmung</span>
-                                    <br><?= escape((string) ($matchedCard['listName'] ?? 'unbekannte Liste')) ?>
-                                    · ID <code><?= escape((string) ($matchedCard['id'] ?? 'unbekannt')) ?></code>
-                                    <?php if (!empty($matchedCard['closed'])): ?> · archiviert<?php endif; ?>
-                                </li>
+                                        <span><?= escape((string) ($matchedCard['listName'] ?? 'unbekannte Liste')) ?><?= !empty($matchedCard['closed']) ? ' · archiviert' : '' ?></span>
+                                    </header>
+                                    <div class="trello-similarity-grid" aria-label="Titelähnlichkeit">
+                                        <div class="trello-similarity-cell average"><span>Durchschnitt</span><strong class="trello-match <?= trelloMatchClass($match['average']) ?>"><?= $match['average'] ?> %</strong></div>
+                                        <div class="trello-similarity-cell"><span>Wortübereinstimmung</span><strong class="trello-metric-score <?= trelloMatchClass($match['words']) ?>"><?= $match['words'] ?> %</strong></div>
+                                        <div class="trello-similarity-cell"><span>Zeichenübereinstimmung</span><strong class="trello-metric-score <?= trelloMatchClass($match['characters']) ?>"><?= $match['characters'] ?> %</strong></div>
+                                        <div class="trello-similarity-cell" title="100 % bedeutet keine abweichenden Wörter; niedrigere Werte zeigen mehr unterschiedliche Wörter."><span>Abweichungswert</span><strong class="trello-metric-score <?= trelloMatchClass($match['deviation']) ?>"><?= $match['deviation'] ?> %</strong></div>
+                                    </div>
+                                    <p class="publication-meta">Karten-ID <code><?= escape((string) ($matchedCard['id'] ?? 'unbekannt')) ?></code></p>
+                                    <?php if ($jobs !== []): ?>
+                                        <form method="post" class="trello-assign-job-form">
+                                            <input type="hidden" name="action" value="link_trello_card">
+                                            <input type="hidden" name="job_id" value="<?= (int) $jobs[0]['id'] ?>">
+                                            <input type="hidden" name="trello_board_api_id" value="<?= escape($trelloBoardApiId) ?>">
+                                            <input type="hidden" name="trello_card_id" value="<?= escape((string) ($matchedCard['id'] ?? '')) ?>">
+                                            <p class="publication-meta">Offener Job: <?= escape(trim((string) $jobs[0]['title'] . ' – ' . (string) ($jobs[0]['company_name'] ?? ''))) ?></p>
+                                            <button type="submit" <?= !$trelloReady ? 'disabled' : '' ?>>Job dieser Karte zuweisen</button>
+                                        </form>
+                                    <?php endif; ?>
+                                    <form method="post" class="trello-card-controls trello-card-manage">
+                                        <input type="hidden" name="action" value="manage_trello_card">
+                                        <input type="hidden" name="card_id" value="<?= escape((string) ($matchedCard['id'] ?? '')) ?>">
+                                        <input type="hidden" name="trello_board_api_id" value="<?= escape($trelloBoardApiId) ?>">
+                                        <label>Ziel-Liste
+                                            <select name="target_list_id" required>
+                                                <?php foreach ($trelloLists as $trelloList): ?>
+                                                    <?php if (empty($trelloList['closed'])): ?>
+                                                        <option value="<?= escape((string) $trelloList['id']) ?>" <?= (string) ($matchedCard['idList'] ?? '') === (string) $trelloList['id'] ? 'selected' : '' ?>><?= escape((string) $trelloList['name']) ?></option>
+                                                    <?php endif; ?>
+                                                <?php endforeach; ?>
+                                            </select>
+                                        </label>
+                                        <button type="submit" name="card_operation" value="move">Verschieben</button>
+                                        <?php if (!empty($matchedCard['closed'])): ?>
+                                            <button type="submit" name="card_operation" value="restore">Wiederherstellen</button>
+                                        <?php else: ?>
+                                            <button type="submit" name="card_operation" value="archive">Archivieren</button>
+                                        <?php endif; ?>
+                                        <button type="submit" name="card_operation" value="delete" class="trello-delete-card">Trello-Karte löschen</button>
+                                    </form>
+                                    <details class="trello-attachments" data-card-id="<?= escape((string) ($matchedCard['id'] ?? '')) ?>" data-board-id="<?= escape($trelloBoardApiId) ?>">
+                                        <summary>Anhänge nach Karten-ID anzeigen (höchste zuerst)</summary>
+                                        <div class="trello-attachment-list" aria-live="polite">Beim Aufklappen werden die Anhänge von Trello geladen.</div>
+                                    </details>
+                                </article>
                             <?php endforeach; ?>
-                        </ul>
+                            </div>
+                        </div>
                     <?php endif; ?>
                 <?php endif; ?>
 
@@ -1192,6 +1539,134 @@ function normalizeTrelloListingUrl(string $url): string
             ajaxStatus.hidden = false;
         }
 
+        document.querySelectorAll('.trello-attachments').forEach((details) => {
+            details.addEventListener('toggle', async () => {
+                if (!details.open || details.dataset.loaded === 'true') return;
+                const list = details.querySelector('.trello-attachment-list');
+                list.textContent = 'Anhänge werden geladen …';
+                const requestData = new FormData();
+                requestData.set('action', 'get_trello_card_attachments');
+                requestData.set('card_id', details.dataset.cardId || '');
+                requestData.set('trello_board_api_id', details.dataset.boardId || '');
+                try {
+                    const response = await fetch(window.location.pathname, {
+                        method: 'POST',
+                        body: requestData,
+                        headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' },
+                    });
+                    const result = await response.json();
+                    if (!response.ok || !result.success) throw new Error(result.message || 'Die Anhänge konnten nicht geladen werden.');
+                    const attachments = Array.isArray(result.attachments) ? result.attachments : [];
+                    attachments.sort((left, right) => String(right.id || '').localeCompare(String(left.id || '')));
+                    list.replaceChildren();
+                    details.dataset.loaded = 'true';
+                    if (attachments.length === 0) {
+                        list.textContent = 'Keine Anhänge auf dieser Karte.';
+                        return;
+                    }
+                    const items = document.createElement('ol');
+                    items.className = 'trello-attachment-list';
+                    for (const attachment of attachments) {
+                        const item = document.createElement('li');
+                        const id = document.createElement('code');
+                        id.textContent = String(attachment.id || 'ohne ID');
+                        item.append(id, document.createTextNode(` · ${attachment.name || 'Anhang ohne Namen'} · `));
+                        const url = String(attachment.url || '');
+                        let safeUrl = false;
+                        try {
+                            safeUrl = ['http:', 'https:'].includes(new URL(url).protocol);
+                        } catch (error) {
+                            safeUrl = false;
+                        }
+                        if (safeUrl) {
+                            const link = document.createElement('a');
+                            link.href = url;
+                            link.target = '_blank';
+                            link.rel = 'noopener noreferrer';
+                            link.textContent = url;
+                            item.append(link);
+                        } else {
+                            item.append(document.createTextNode(url || 'Kein URL-Wert'));
+                        }
+                        if (attachment.date) item.append(document.createTextNode(` · ${attachment.date}`));
+                        items.append(item);
+                    }
+                    list.append(items);
+                } catch (error) {
+                    list.textContent = error.message || 'Die Anhänge konnten nicht geladen werden.';
+                }
+            });
+        });
+
+        let draggedTrelloCardId = '';
+        document.querySelectorAll('.trello-result-card[draggable="true"]').forEach((cardElement) => {
+            cardElement.addEventListener('dragstart', (event) => {
+                if (!(event.target instanceof Element) || !event.target.closest('.trello-drag-handle')) {
+                    event.preventDefault();
+                    return;
+                }
+                draggedTrelloCardId = cardElement.dataset.trelloCardId || '';
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('text/plain', draggedTrelloCardId);
+                cardElement.classList.add('is-dragging');
+            });
+            cardElement.addEventListener('dragend', () => {
+                draggedTrelloCardId = '';
+                document.querySelectorAll('.trello-result-card').forEach((item) => item.classList.remove('is-drop-target', 'is-dragging'));
+            });
+            cardElement.addEventListener('dragover', (event) => {
+                const sourceId = draggedTrelloCardId || event.dataTransfer.getData('text/plain');
+                if (sourceId && sourceId !== cardElement.dataset.trelloCardId) {
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = 'move';
+                    cardElement.classList.add('is-drop-target');
+                }
+            });
+            cardElement.addEventListener('dragleave', (event) => {
+                if (!cardElement.contains(event.relatedTarget)) cardElement.classList.remove('is-drop-target');
+            });
+            cardElement.addEventListener('drop', async (event) => {
+                event.preventDefault();
+                cardElement.classList.remove('is-drop-target');
+                const sourceId = draggedTrelloCardId || event.dataTransfer.getData('text/plain');
+                const targetId = cardElement.dataset.trelloCardId || '';
+                if (!sourceId || !targetId || sourceId === targetId) return;
+                const sourceCard = document.querySelector(`.trello-result-card[data-trello-card-id="${CSS.escape(sourceId)}"]`);
+                const sourceName = sourceCard?.querySelector('.trello-result-heading strong')?.textContent.trim() || 'Quellkarte';
+                const targetName = cardElement.querySelector('.trello-result-heading strong')?.textContent.trim() || 'Zielkarte';
+                if (!window.confirm(`„${sourceName}“ auf „${targetName}“ zusammenführen? Die Quellkarte wird nach der Übertragung gelöscht.`)) return;
+                const requestData = new FormData();
+                requestData.set('action', 'merge_trello_cards');
+                requestData.set('source_card_id', sourceId);
+                requestData.set('target_card_id', targetId);
+                requestData.set('trello_board_api_id', cardElement.dataset.boardId || '');
+                showStatus('Trello-Karten werden zusammengeführt …');
+                try {
+                    const response = await fetch(window.location.pathname, {
+                        method: 'POST',
+                        body: requestData,
+                        headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' },
+                    });
+                    const result = await response.json();
+                    if (!response.ok || !result.success) throw new Error(result.message || 'Die Karten konnten nicht zusammengeführt werden.');
+                    const mergedNotice = `Karten zusammengeführt: ${result.attachments_copied} Anhänge übertragen, ${result.attachments_skipped} Duplikate ausgelassen.`;
+                    sessionStorage.setItem('trello-action-notice', JSON.stringify({ message: mergedNotice, card_url: '' }));
+                    window.location.reload();
+                } catch (error) {
+                    showStatus(error.message || 'Die Karten konnten nicht zusammengeführt werden.', true);
+                }
+            });
+        });
+
+        document.querySelectorAll('.trello-card-manage').forEach((form) => {
+            form.addEventListener('submit', (event) => {
+                if (event.submitter?.value === 'delete'
+                    && !window.confirm('Diese Trello-Karte endgültig löschen? Das lässt sich in Trello nicht rückgängig machen.')) {
+                    event.preventDefault();
+                }
+            });
+        });
+
         selectAllJobs?.addEventListener('change', () => {
             jobCheckboxes().forEach((checkbox) => { checkbox.checked = selectAllJobs.checked; });
         });
@@ -1216,6 +1691,24 @@ function normalizeTrelloListingUrl(string $url): string
             });
         });
 
+        document.querySelectorAll('.job select[name="trello_list_id"]').forEach((listSelect) => {
+            const createForm = listSelect.closest('form');
+            const classificationLabels = {
+                'abweichender stack': 'a',
+                'unterqualifiziert': 'u',
+                'uninteressant': 'ü',
+            };
+            const syncListLabel = () => {
+                const listName = listSelect.selectedOptions[0]?.textContent.trim().toLocaleLowerCase('de-DE') || '';
+                for (const [targetList, hotkey] of Object.entries(classificationLabels)) {
+                    const checkbox = createForm?.querySelector(`[data-hotkey-label="${hotkey}"]`);
+                    if (checkbox) checkbox.checked = listName === targetList;
+                }
+            };
+            listSelect.addEventListener('change', syncListLabel);
+            syncListLabel();
+        });
+
         document.addEventListener('keydown', (event) => {
             if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
             const target = event.target;
@@ -1235,10 +1728,6 @@ function normalizeTrelloListingUrl(string $url): string
                     showStatus(`Für „${key}“ wurde kein passendes Trello-Label gefunden.`, true);
                     return;
                 }
-                hotkeyCheckbox.checked = !hotkeyCheckbox.checked;
-                hotkeyCheckbox.closest('details')?.setAttribute('open', '');
-                showStatus(`Label „${hotkeyCheckbox.closest('label')?.textContent.trim()}“ ${hotkeyCheckbox.checked ? 'aktiviert' : 'deaktiviert'}.`);
-                return;
             }
             if (key === 'd') {
                 firstJob.querySelector('.job-delete-form')?.requestSubmit();
@@ -1247,22 +1736,33 @@ function normalizeTrelloListingUrl(string $url): string
 
             const createForm = firstJob.querySelector('form input[name="action"][value="create_trello_card"]')?.closest('form');
             const listSelect = createForm?.querySelector('select[name="trello_list_id"]');
+            const createButton = createForm?.querySelector('button[type="submit"]');
+            const requestedListName = key === 'a'
+                ? 'abweichender stack'
+                : (key === 'u' ? 'unterqualifiziert' : (key === 'ü' ? 'uninteressant' : 'nicht mehr vorhanden'));
             const targetList = Array.from(listSelect?.options ?? []).find((option) =>
-                option.textContent.trim().toLocaleLowerCase('de-DE') === 'nicht mehr vorhanden'
+                option.textContent.trim().toLocaleLowerCase('de-DE') === requestedListName
             );
             if (!createForm || !listSelect || !targetList) {
-                showStatus('Die offene Trello-Liste „Nicht mehr vorhanden“ wurde nicht gefunden.', true);
+                showStatus(`Die offene Trello-Liste „${requestedListName}“ wurde nicht gefunden.`, true);
                 return;
             }
-            if (createForm.querySelector('button[type="submit"]')?.disabled) {
+            if (!createButton || createButton.disabled) {
                 showStatus('Die Trello-Karte kann gerade nicht erstellt werden.', true);
                 return;
             }
             listSelect.value = targetList.value;
-            createForm.requestSubmit();
+            if (key === 'a' || key === 'u' || key === 'ü') {
+                for (const labelKey of ['a', 'u', 'ü']) {
+                    const checkbox = createForm.querySelector(`[data-hotkey-label="${labelKey}"]`);
+                    if (checkbox) checkbox.checked = labelKey === key;
+                }
+            }
+            createForm.closest('details')?.setAttribute('open', '');
+            createForm.requestSubmit(createButton);
         });
 
-        document.querySelectorAll('.job form, #bulk-delete-form').forEach((form) => {
+        document.querySelectorAll('.job form, #bulk-delete-form, form.trello-assign-job-form').forEach((form) => {
             form.addEventListener('submit', async (event) => {
                 if (event.defaultPrevented) return;
                 event.preventDefault();
@@ -1316,7 +1816,10 @@ function normalizeTrelloListingUrl(string $url): string
                         showStatus(`${result.deleted} Job(s) gelöscht.`);
                         searchNextJob();
                     } else if (result.action === 'linked' || result.action === 'created') {
-                        form.closest('.job')?.remove();
+                        const linkedJobId = String(result.job_id ?? submittedJobId ?? '');
+                        const linkedJob = form.closest('.job')
+                            || document.querySelector(`.job[data-job-id="${CSS.escape(linkedJobId)}"]`);
+                        linkedJob?.remove();
                         setJobCount(-1);
                         const message = result.action === 'created'
                             ? (result.attachment_warning ? 'Trello-Karte erstellt und Job zugeordnet. Ein Anzeigen-Link konnte nicht angehängt werden.' : 'Trello-Karte erstellt und Job zugeordnet.')

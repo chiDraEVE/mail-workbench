@@ -66,8 +66,13 @@ def normalize_job_url(url: str) -> str:
         if not key.lower().startswith("utm_")
         and key.lower() not in _TRACKING_PARAMETERS
     ]
-    if _host_is(host, "linkedin.com") and re.search(r"/(?:comm/)?jobs/view/[^/]+/?$", path):
-        path = path.rstrip("/")
+    linkedin_job = (
+        re.fullmatch(r"/(?:comm/)?jobs/view/([^/]+)/?", path)
+        if _host_is(host, "linkedin.com")
+        else None
+    )
+    if linkedin_job:
+        path = f"/jobs/view/{linkedin_job.group(1)}"
         query_items = []
     elif _host_is(host, "arbeitsagentur.de") and re.search(r"/jobsuche/jobdetail/[^/]+/?$", path):
         path = path.rstrip("/")
@@ -103,7 +108,9 @@ def canonical_job_url(url: str) -> str:
     except ValueError:
         return url.strip()
     if _host_is(host, "linkedin.com") and re.search(r"/(?:comm/)?jobs/view/[^/]+/?$", parts.path):
-        return normalize_job_url(url)
+        normalized = urlsplit(normalize_job_url(url))
+        canonical_path = normalized.path.rstrip("/") + "/"
+        return urlunsplit((normalized.scheme, normalized.netloc, canonical_path, normalized.query, ""))
     return url.strip()
 
 

@@ -40,7 +40,7 @@ class NormalizedJobUrlTests(unittest.TestCase):
     def test_linkedin_job_url_drops_tracking_query_and_trailing_slash(self) -> None:
         self.assertEqual(
             normalize_job_url("https://www.linkedin.com/comm/jobs/view/4204754597/?trackingId=x&refId=y"),
-            "https://www.linkedin.com/comm/jobs/view/4204754597",
+            "https://www.linkedin.com/jobs/view/4204754597",
         )
 
     def test_query_id_platforms_keep_only_the_id(self) -> None:
