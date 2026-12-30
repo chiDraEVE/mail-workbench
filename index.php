@@ -616,7 +616,8 @@ if ($missingSettings !== []) {
                                 ], static fn (string $part): bool => $part !== '');
                                 $jobTitle = implode(' – ', $cardNameParts);
                                 $titleDiffers = !titlesMatch($jobTitle, (string) ($card['name'] ?? ''));
-                                if ($titleDiffers && ($_POST['confirm_title_override'] ?? '') !== '1') {
+                                $titleDecision = (string) ($_POST['title_decision'] ?? '');
+                                if ($titleDiffers && !in_array($titleDecision, ['override', 'keep'], true)) {
                                     $titleOverrideConfirmation = [
                                         'job_id' => $jobId,
                                         'card_id' => (string) $card['id'],
@@ -624,12 +625,12 @@ if ($missingSettings !== []) {
                                         'job_title' => $jobTitle,
                                         'card_description' => (string) ($_POST['card_description'] ?? ''),
                                     ];
-                                    $trelloMessage = 'Der vorgesehene Kartentitel unterscheidet sich vom aktuellen Trello-Kartentitel. Bitte bestätige, ob er überschrieben werden soll.';
+                                    $trelloMessage = 'Der vorgesehene Kartentitel unterscheidet sich vom aktuellen Trello-Kartentitel. Bitte wähle, ob du ihn überschreiben, beibehalten oder die Zuordnung abbrechen möchtest.';
                                 } else {
                                 $cardDescription = trim((string) ($_POST['card_description'] ?? ''));
                                 // Linking a job means this is an active listing again.
                                 $cardUpdates = ['closed' => false];
-                                if ($titleDiffers) {
+                                if ($titleDiffers && $titleDecision === 'override') {
                                     $cardUpdates['name'] = $jobTitle;
                                 }
                                 if ($cardDescription !== '') {
@@ -1209,6 +1210,9 @@ function normalizeTrelloListingUrl(string $url): string
         .trello-metric-score.high { color: #155724; background: #d4edda; }
         .trello-metric-score.medium { color: #765900; background: #fff3cd; }
         .trello-metric-score.low { color: #842029; background: #f8d7da; }
+        .title-decision-dialog { max-width: 34rem; padding: 1.25rem; border: 1px solid color-mix(in srgb, currentColor 28%, transparent); border-radius: .65rem; color: CanvasText; background: Canvas; }
+        .title-decision-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+        .title-decision-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .6rem; margin-top: 1rem; }
         .trello-card-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .55rem; margin-top: .8rem; }
         .trello-card-controls label { display: grid; gap: .15rem; }
         .trello-attachments { margin-top: .75rem; }
@@ -1236,7 +1240,7 @@ function normalizeTrelloListingUrl(string $url): string
             <section aria-labelledby="jobs-heading">
                 <h2 id="jobs-heading">Jobs ohne Trello-Zuordnung</h2>
                 <p id="unassigned-job-count" data-count="<?= $totalJobs ?>"><?= number_format($totalJobs, 0, ',', '.') ?> nicht zugeordnete Jobs</p>
-                <p class="publication-meta">Tastatur für den obersten sichtbaren Job: <kbd>d</kbd> löschen · <kbd>n</kbd> Karte in „Nicht mehr vorhanden“ erstellen · <kbd>a</kbd> Karte in „Abweichender Stack“ erstellen · <kbd>u</kbd> Karte in „Unterqualifiziert“ erstellen · <kbd>ü</kbd> Karte in „Uninteressant/Suspekt/Absurd“ erstellen. Kürzel wirken außerhalb von Textfeldern; im Beschreibungsfeld wechselt <kbd>Escape</kbd> zum Erstellen-Button.</p>
+                <p class="publication-meta">Tastatur für den obersten sichtbaren Job: <kbd>d</kbd> löschen · <kbd>n</kbd> Karte in „Nicht mehr vorhanden“ erstellen · <kbd>a</kbd> Karte in „Abweichender Stack“ erstellen · <kbd>u</kbd> Karte in „Unterqualifiziert“ erstellen · <kbd>ü</kbd> Karte in „Uninteressant/Suspekt/Absurd“ erstellen · <kbd>t</kbd> neue Karte vorbereiten. Kürzel wirken außerhalb von Textfeldern; im Beschreibungsfeld wechselt <kbd>Escape</kbd> zum Erstellen-Button.</p>
                 <p id="ajax-status" class="status" role="status" hidden></p>
                 <?php if ($actionMessage !== null): ?>
                     <p class="status" role="status"><?= escape($actionMessage) ?></p>
@@ -1268,9 +1272,10 @@ function normalizeTrelloListingUrl(string $url): string
                         <input type="hidden" name="trello_board_api_id" value="<?= escape($trelloBoardApiId) ?>">
                         <input type="hidden" name="trello_card_id" value="<?= escape($titleOverrideConfirmation['card_id']) ?>">
                         <input type="hidden" name="card_description" value="<?= escape($titleOverrideConfirmation['card_description']) ?>">
-                        <input type="hidden" name="confirm_title_override" value="1">
                         <p>Aktueller Kartentitel: <strong><?= escape($titleOverrideConfirmation['card_name']) ?></strong><br>Vorgesehener Kartentitel: <strong><?= escape($titleOverrideConfirmation['job_title']) ?></strong></p>
-                        <button type="submit">Kartentitel überschreiben und zuordnen</button>
+                        <button type="submit" name="title_decision" value="override">Kartentitel überschreiben und zuordnen</button>
+                        <button type="submit" name="title_decision" value="keep">Vorhandenen Kartentitel beibehalten und zuordnen</button>
+                        <a href="<?= escape((string) ($_SERVER['REQUEST_URI'] ?? '/')) ?>">Abbrechen</a>
                     </form>
                 <?php endif; ?>
                 <?php if (($_GET['notice'] ?? '') === 'linked'): ?>
@@ -1298,7 +1303,7 @@ function normalizeTrelloListingUrl(string $url): string
                         <?php endif; ?>
                     </p>
                 <?php endif; ?>
-                <form id="trello-search-form" class="sort-form" method="get"<?= $trelloSearch !== '' && $trelloReady ? ' data-trello-focus="' . (count($trelloSearchResults) === 0 ? 'create' : (count($trelloSearchResults) === 1 ? 'link' : 'multiple')) . '"' : '' ?>>
+                <form id="trello-search-form" class="sort-form" method="get"<?= $trelloSearch !== '' && $trelloReady ? ' data-trello-focus="' . ($trelloSearchResults === [] ? 'create' : 'assign') . '"' : '' ?>>
                     <label for="trello-search">Trello-Karten durchsuchen</label>
                     <input id="trello-search" name="trello_search" type="search" value="<?= escape($trelloSearch) ?>" placeholder="Suchtext eingeben">
                     <input type="hidden" name="platform" value="<?= escape($platform) ?>">
@@ -1342,8 +1347,8 @@ function normalizeTrelloListingUrl(string $url): string
                                         <span><?= escape((string) ($matchedCard['listName'] ?? 'unbekannte Liste')) ?><?= !empty($matchedCard['closed']) ? ' · archiviert' : '' ?></span>
                                     </header>
                                     <div class="trello-similarity-grid" aria-label="Titelähnlichkeit">
-                                        <div class="trello-similarity-cell average"><span>Durchschnitt</span><strong class="trello-match <?= trelloMatchClass($match['average']) ?>"><?= $match['average'] ?> %</strong></div>
                                         <div class="trello-similarity-cell"><span>Wortübereinstimmung</span><strong class="trello-metric-score <?= trelloMatchClass($match['words']) ?>"><?= $match['words'] ?> %</strong></div>
+                                        <div class="trello-similarity-cell average"><span>Durchschnitt</span><strong class="trello-match <?= trelloMatchClass($match['average']) ?>"><?= $match['average'] ?> %</strong></div>
                                         <div class="trello-similarity-cell"><span>Zeichenübereinstimmung</span><strong class="trello-metric-score <?= trelloMatchClass($match['characters']) ?>"><?= $match['characters'] ?> %</strong></div>
                                         <div class="trello-similarity-cell" title="0 % bedeutet keine abweichenden Wörter; fehlende und zusätzliche Wörter erhöhen die Abweichung bis maximal 100 %."><span>Abweichung</span><strong class="trello-metric-score <?= trelloMatchClass(100 - $match['deviation']) ?>"><?= $match['deviation'] ?> %</strong></div>
                                     </div>
@@ -1595,21 +1600,25 @@ function normalizeTrelloListingUrl(string $url): string
 
         const trelloFocusAction = trelloSearchForm?.dataset.trelloFocus;
         if (trelloFocusAction) {
-            const actionInput = document.querySelector(`.job input[name="action"][value="${trelloFocusAction === 'create' ? 'create_trello_card' : 'link_trello_card'}"]`);
-            const actionForm = actionInput?.closest('form');
-            const actionDetails = actionForm?.closest('details');
-            if (actionForm && actionDetails) {
-                actionDetails.open = true;
-                if (trelloFocusAction === 'create') {
-                    const listingLink = document.querySelector('.job .publication a[href]');
-                    if (listingLink) {
-                        window.open(listingLink.href, '_blank', 'noopener,noreferrer');
+            if (trelloFocusAction === 'assign') {
+                document.querySelector('.trello-assign-job-form button[type="submit"]')?.focus();
+            } else {
+                const actionInput = document.querySelector(`.job input[name="action"][value="${trelloFocusAction === 'create' ? 'create_trello_card' : 'link_trello_card'}"]`);
+                const actionForm = actionInput?.closest('form');
+                const actionDetails = actionForm?.closest('details');
+                if (actionForm && actionDetails) {
+                    actionDetails.open = true;
+                    if (trelloFocusAction === 'create') {
+                        const listingLink = document.querySelector('.job .publication a[href]');
+                        if (listingLink) {
+                            window.open(listingLink.href, '_blank', 'noopener,noreferrer');
+                        }
                     }
-                }
-                if (trelloFocusAction === 'create') {
-                    actionForm.querySelector('textarea[name="card_description"]')?.focus();
-                } else if (trelloFocusAction === 'link') {
-                    actionForm.querySelector('button[type="submit"]')?.focus();
+                    if (trelloFocusAction === 'create') {
+                        actionForm.querySelector('textarea[name="card_description"]')?.focus();
+                    } else if (trelloFocusAction === 'link') {
+                        actionForm.querySelector('button[type="submit"]')?.focus();
+                    }
                 }
             }
         }
@@ -1646,6 +1655,47 @@ function normalizeTrelloListingUrl(string $url): string
             }
             ajaxStatus.classList.toggle('success', !isError);
             ajaxStatus.hidden = false;
+        }
+
+        function chooseTitleDecision(details) {
+            return new Promise((resolve) => {
+                const dialog = document.createElement('dialog');
+                dialog.className = 'title-decision-dialog';
+                dialog.setAttribute('aria-labelledby', 'title-decision-heading');
+                const heading = document.createElement('h2');
+                heading.id = 'title-decision-heading';
+                heading.textContent = 'Trello-Kartentitel';
+                const message = document.createElement('p');
+                message.append('Aktuell: ');
+                const currentTitle = document.createElement('strong');
+                currentTitle.textContent = details.card_name || '(ohne Titel)';
+                message.append(currentTitle, document.createElement('br'), 'Vorgesehen: ');
+                const proposedTitle = document.createElement('strong');
+                proposedTitle.textContent = details.job_title || '(ohne Titel)';
+                message.append(proposedTitle);
+                const actions = document.createElement('div');
+                actions.className = 'title-decision-actions';
+                const choices = [
+                    ['cancel', 'Abbrechen'],
+                    ['keep', 'Nicht überschreiben'],
+                    ['override', 'Überschreiben'],
+                ];
+                for (const [value, label] of choices) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.textContent = label;
+                    button.addEventListener('click', () => dialog.close(value));
+                    actions.append(button);
+                    if (value === 'cancel') button.autofocus = true;
+                }
+                dialog.append(heading, message, actions);
+                dialog.addEventListener('close', () => {
+                    resolve(dialog.returnValue === 'override' || dialog.returnValue === 'keep' ? dialog.returnValue : null);
+                    dialog.remove();
+                }, { once: true });
+                document.body.append(dialog);
+                dialog.showModal();
+            });
         }
 
         document.querySelectorAll('.trello-attachments').forEach((details) => {
@@ -1850,7 +1900,7 @@ function normalizeTrelloListingUrl(string $url): string
             if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
             const target = event.target;
             const key = event.key.toLowerCase();
-            if (!['d', 'n', 'u', 'a', 'ü'].includes(key)) return;
+            if (!['d', 'n', 'u', 'a', 'ü', 't'].includes(key)) return;
             if (target instanceof Element && (
                 target.closest('input, textarea, [contenteditable="true"]')
                 || (target.closest('select') && !['u', 'a', 'ü'].includes(key))
@@ -1859,6 +1909,22 @@ function normalizeTrelloListingUrl(string $url): string
             const firstJob = document.querySelector('.job');
             if (!firstJob) return;
             event.preventDefault();
+            if (key === 't') {
+                const assignmentPanels = Array.from(firstJob.querySelectorAll('details.trello-assign'));
+                const existingCardPanel = assignmentPanels[0];
+                const createCardPanel = assignmentPanels[1];
+                const descriptionField = createCardPanel?.querySelector('textarea[name="card_description"]');
+                if (!createCardPanel || !descriptionField) {
+                    showStatus('Das Formular zum Erstellen einer Trello-Karte wurde nicht gefunden.', true);
+                    return;
+                }
+                if (existingCardPanel) existingCardPanel.open = false;
+                createCardPanel.open = true;
+                descriptionField.focus();
+                const listingLink = firstJob.querySelector('.publication a[href]');
+                if (listingLink) window.open(listingLink.href, '_blank', 'noopener,noreferrer');
+                return;
+            }
             if (['u', 'a'].includes(key)) {
                 const hotkeyCheckbox = firstJob.querySelector(`[data-hotkey-label="${key}"]`);
                 if (!hotkeyCheckbox) {
@@ -1921,9 +1987,9 @@ function normalizeTrelloListingUrl(string $url): string
                     let result = await response.json();
                     if (result.confirm_title_override) {
                         const confirmDetails = result.confirm_title_override;
-                        const promptText = `Der aktuelle Kartentitel lautet „${confirmDetails.card_name}“, der vorgesehene Titel lautet „${confirmDetails.job_title}“.\n\nSoll der Kartentitel überschrieben und die Karte zugeordnet werden?`;
-                        if (!window.confirm(promptText)) throw new Error('Zuordnung abgebrochen.');
-                        submittedData.set('confirm_title_override', '1');
+                        const titleDecision = await chooseTitleDecision(confirmDetails);
+                        if (titleDecision === null) throw new Error('Zuordnung abgebrochen.');
+                        submittedData.set('title_decision', titleDecision);
                         response = await fetch(window.location.pathname, {
                             method: 'POST',
                             body: submittedData,
