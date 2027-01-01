@@ -36,6 +36,15 @@ $trelloApiKey = $setting('TRELLO_API_KEY');
 $trelloApiToken = $setting('TRELLO_API_TOKEN');
 $trelloBoardId = $setting('TRELLO_BOARD_ID');
 $trelloBoardApiId = $trelloBoardId;
+$recruitingCompanies = json_decode((string) @file_get_contents(__DIR__ . '/recruiting_companies.json'), true);
+$recruitingCompanies = is_array($recruitingCompanies) ? array_values(array_filter($recruitingCompanies, 'is_string')) : [];
+$recruitingCompanyNamesByNormalized = [];
+foreach ($recruitingCompanies as $recruitingCompany) {
+    $normalizedRecruitingCompany = lowercase(trim(preg_replace('/\s+/u', ' ', $recruitingCompany) ?? $recruitingCompany));
+    if ($normalizedRecruitingCompany !== '') {
+        $recruitingCompanyNamesByNormalized[$normalizedRecruitingCompany] = $recruitingCompany;
+    }
+}
 
 $missingSettings = [];
 foreach (['DB_NAME' => $databaseName, 'DB_USER' => $databaseUser, 'DB_PASSWORD' => $databasePassword] as $name => $value) {
@@ -62,6 +71,7 @@ $trelloLabelHotkeys = [
     'unterqualifiziert' => 'u',
     'abweichender stack' => 'a',
     'anderer stack' => 'a',
+    'remote-angabe irreführend' => 'r',
 ];
 $trelloCardsById = [];
 $trelloError = null;
@@ -1171,6 +1181,8 @@ function normalizeTrelloListingUrl(string $url): string
         .job { margin: 1rem 0; }
         .job h2 { margin: 0 0 .4rem; font-size: 1.2rem; }
         .job-meta, .publication-meta { color: GrayText; }
+        .recruiting-company-overview { padding: .7rem .85rem; border: 1px solid #d6a900; border-radius: .45rem; color: #5d4700; background: #fff5c2; }
+        .recruiting-company-tag { display: inline-block; margin-left: .4rem; padding: 0 .4rem; border: 1px solid #d6a900; border-radius: 999px; color: #5d4700; background: #fff0a3; font-size: .78rem; font-weight: 700; vertical-align: .08em; }
         .publication { margin-top: .75rem; }
         .publication-meta { font-size: .9rem; }
         nav, .pagination { display: flex; flex-wrap: wrap; gap: 1rem; margin-top: 1.5rem; }
@@ -1223,6 +1235,9 @@ function normalizeTrelloListingUrl(string $url): string
 <body>
     <main>
         <h1>Mail Workbench</h1>
+        <?php if ($jobs !== []): ?>
+            <p><a href="#first-job">Zum ersten Job ↓</a></p>
+        <?php endif; ?>
         <?php if (!$databaseConnected): ?>
             <p class="status" role="status"><?= escape($pageError ?? 'Datenbankverbindung nicht verfügbar.') ?></p>
         <?php endif; ?>
@@ -1240,7 +1255,14 @@ function normalizeTrelloListingUrl(string $url): string
             <section aria-labelledby="jobs-heading">
                 <h2 id="jobs-heading">Jobs ohne Trello-Zuordnung</h2>
                 <p id="unassigned-job-count" data-count="<?= $totalJobs ?>"><?= number_format($totalJobs, 0, ',', '.') ?> nicht zugeordnete Jobs</p>
-                <p class="publication-meta">Tastatur für den obersten sichtbaren Job: <kbd>d</kbd> löschen · <kbd>n</kbd> Karte in „Nicht mehr vorhanden“ erstellen · <kbd>a</kbd> Karte in „Abweichender Stack“ erstellen · <kbd>u</kbd> Karte in „Unterqualifiziert“ erstellen · <kbd>ü</kbd> Karte in „Uninteressant/Suspekt/Absurd“ erstellen · <kbd>t</kbd> neue Karte vorbereiten. Kürzel wirken außerhalb von Textfeldern; im Beschreibungsfeld wechselt <kbd>Escape</kbd> zum Erstellen-Button.</p>
+                <?php if ($recruitingCompanies !== []): ?>
+                    <p class="recruiting-company-overview"><strong>Recruiting-Firmen mit eigener Deduplizierung:</strong>
+                        <?php foreach ($recruitingCompanies as $recruitingCompanyIndex => $recruitingCompany): ?>
+                            <?= $recruitingCompanyIndex > 0 ? ' · ' : '' ?><span><?= escape($recruitingCompany) ?></span>
+                        <?php endforeach; ?>
+                    </p>
+                <?php endif; ?>
+                <p class="publication-meta">Tastatur für den obersten sichtbaren Job: <kbd>d</kbd> löschen · <kbd>n</kbd> Karte in „Nicht mehr vorhanden“ erstellen · <kbd>a</kbd> Karte in „Abweichender Stack“ erstellen · <kbd>u</kbd> Karte in „Unterqualifiziert“ erstellen · <kbd>r</kbd> Label „Remote-Angabe irreführend“ setzen und in „Uninteressant“ erstellen · <kbd>ü</kbd> Karte in „Uninteressant/Suspekt/Absurd“ erstellen · <kbd>t</kbd> neue Karte vorbereiten. Kürzel wirken außerhalb von Textfeldern; im Beschreibungsfeld wechselt <kbd>Escape</kbd> zum Erstellen-Button.</p>
                 <p id="ajax-status" class="status" role="status" hidden></p>
                 <?php if ($actionMessage !== null): ?>
                     <p class="status" role="status"><?= escape($actionMessage) ?></p>
@@ -1429,12 +1451,17 @@ function normalizeTrelloListingUrl(string $url): string
                 <?php if ($jobs === []): ?>
                     <p>Noch keine Jobs vorhanden.</p>
                 <?php else: ?>
-                    <?php foreach ($jobs as $job): ?>
-                        <article class="job" data-job-id="<?= (int) $job['id'] ?>" data-trello-search="<?= escape(trim((string) $job['title'] . ' ' . (string) ($job['company_name'] ?? '') . ' ' . (string) ($job['location'] ?? ''))) ?>">
+                    <?php foreach ($jobs as $jobIndex => $job): ?>
+                        <?php
+                        $companyName = trim((string) ($job['company_name'] ?? ''));
+                        $normalizedCompanyName = lowercase(trim(preg_replace('/\s+/u', ' ', $companyName) ?? $companyName));
+                        $isRecruitingCompany = isset($recruitingCompanyNamesByNormalized[$normalizedCompanyName]);
+                        ?>
+                        <article<?= $jobIndex === 0 ? ' id="first-job"' : '' ?> class="job" data-job-id="<?= (int) $job['id'] ?>" data-trello-search="<?= escape(trim((string) $job['title'] . ' ' . (string) ($job['company_name'] ?? '') . ' ' . (string) ($job['location'] ?? ''))) ?>">
                             <label><input class="job-select" form="bulk-delete-form" type="checkbox" name="job_ids[]" value="<?= (int) $job['id'] ?>"> Job auswählen</label>
                             <h2><?= escape($job['title']) ?></h2>
                             <p class="job-meta job-summary-meta">
-                                <?= escape($job['company_name'] ?: 'Unternehmen unbekannt') ?>
+                                <?= escape($companyName !== '' ? $companyName : 'Unternehmen unbekannt') ?><?php if ($isRecruitingCompany): ?> <span class="recruiting-company-tag" title="Als Recruiting-Firma von der normalen Job-Deduplizierung ausgenommen">Recruit</span><?php endif; ?>
                                 <?php if ($job['location']): ?> · <?= escape($job['location']) ?><?php endif; ?>
                                 <?php if ($job['work_mode']): ?> · <?= escape($job['work_mode']) ?><?php endif; ?>
                             </p>
@@ -1579,6 +1606,8 @@ function normalizeTrelloListingUrl(string $url): string
 
         const trelloSearchForm = document.getElementById('trello-search-form');
         const trelloSearchInput = document.getElementById('trello-search');
+        const recruitingCompanyNames = new Set(<?= json_encode(array_keys($recruitingCompanyNamesByNormalized), JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>);
+        const normalizeRecruitingCompany = (name) => String(name || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('de-DE');
         const pageUrl = new URL(window.location.href);
         if (pageUrl.searchParams.has('trello_search') || !document.querySelector('[data-trello-search]')) {
             const savedActionNotice = sessionStorage.getItem('trello-action-notice');
@@ -1900,10 +1929,10 @@ function normalizeTrelloListingUrl(string $url): string
             if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
             const target = event.target;
             const key = event.key.toLowerCase();
-            if (!['d', 'n', 'u', 'a', 'ü', 't'].includes(key)) return;
+            if (!['d', 'n', 'u', 'a', 'ü', 't', 'r'].includes(key)) return;
             if (target instanceof Element && (
                 target.closest('input, textarea, [contenteditable="true"]')
-                || (target.closest('select') && !['u', 'a', 'ü'].includes(key))
+                || (target.closest('select') && !['u', 'a', 'ü', 'r'].includes(key))
             )) return;
 
             const firstJob = document.querySelector('.job');
@@ -1925,7 +1954,7 @@ function normalizeTrelloListingUrl(string $url): string
                 if (listingLink) window.open(listingLink.href, '_blank', 'noopener,noreferrer');
                 return;
             }
-            if (['u', 'a'].includes(key)) {
+            if (['u', 'a', 'r'].includes(key)) {
                 const hotkeyCheckbox = firstJob.querySelector(`[data-hotkey-label="${key}"]`);
                 if (!hotkeyCheckbox) {
                     showStatus(`Für „${key}“ wurde kein passendes Trello-Label gefunden.`, true);
@@ -1940,15 +1969,19 @@ function normalizeTrelloListingUrl(string $url): string
             const createForm = firstJob.querySelector('form input[name="action"][value="create_trello_card"]')?.closest('form');
             const listSelect = createForm?.querySelector('select[name="trello_list_id"]');
             const createButton = createForm?.querySelector('button[type="submit"]');
-            const requestedListName = key === 'a'
-                ? 'abweichender stack'
-                : (key === 'u' ? 'unterqualifiziert' : (key === 'ü' ? 'uninteressant/suspekt/absurd' : 'nicht mehr vorhanden'));
+            const requestedListNames = key === 'a'
+                ? ['abweichender stack']
+                : (key === 'u'
+                    ? ['unterqualifiziert']
+                    : (key === 'r'
+                        ? ['uninteressant', 'uninteressant/suspekt/absurd']
+                        : (key === 'ü' ? ['uninteressant/suspekt/absurd', 'uninteressant'] : ['nicht mehr vorhanden'])));
             const normalizeListName = (name) => name.trim().toLocaleLowerCase('de-DE').replace(/\s*\/\s*/g, '/');
             const targetList = Array.from(listSelect?.options ?? []).find((option) =>
-                normalizeListName(option.textContent) === requestedListName
+                requestedListNames.includes(normalizeListName(option.textContent))
             );
             if (!createForm || !listSelect || !targetList) {
-                showStatus(`Die offene Trello-Liste „${requestedListName}“ wurde nicht gefunden.`, true);
+                showStatus(`Keine passende offene Trello-Liste gefunden: ${requestedListNames.map((name) => `„${name}“`).join(' oder ')}.`, true);
                 return;
             }
             if (!createButton || createButton.disabled) {
@@ -1956,8 +1989,8 @@ function normalizeTrelloListingUrl(string $url): string
                 return;
             }
             listSelect.value = targetList.value;
-            if (key === 'a' || key === 'u') {
-                for (const labelKey of ['a', 'u']) {
+            if (key === 'a' || key === 'u' || key === 'r') {
+                for (const labelKey of ['a', 'u', 'r']) {
                     const checkbox = createForm.querySelector(`[data-hotkey-label="${labelKey}"]`);
                     if (checkbox) checkbox.checked = labelKey === key;
                 }
@@ -2003,7 +2036,15 @@ function normalizeTrelloListingUrl(string $url): string
                         const article = form.closest('.job');
                         article.querySelector('h2').textContent = result.title;
                         const summary = article.querySelector('.job-summary-meta');
-                        summary.replaceChildren(document.createTextNode(result.company || 'Unternehmen unbekannt'));
+                        const companyName = result.company || '';
+                        summary.replaceChildren(document.createTextNode(companyName || 'Unternehmen unbekannt'));
+                        if (recruitingCompanyNames.has(normalizeRecruitingCompany(companyName))) {
+                            const recruitingTag = document.createElement('span');
+                            recruitingTag.className = 'recruiting-company-tag';
+                            recruitingTag.title = 'Als Recruiting-Firma von der normalen Job-Deduplizierung ausgenommen';
+                            recruitingTag.textContent = 'Recruit';
+                            summary.append(document.createTextNode(' '), recruitingTag);
+                        }
                         if (result.location) summary.append(document.createTextNode(` · ${result.location}`));
                         if (result.work_mode) summary.append(document.createTextNode(` · ${result.work_mode}`));
                         article.dataset.trelloSearch = [result.title, result.company, result.location].filter(Boolean).join(' ').trim();
