@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import unicodedata
+from pathlib import Path
 
 from python.email_import.models import EmailRecord
 from .extractors import extractor_for_sender
@@ -269,18 +271,9 @@ class EmailJobProcessor:
             self.connection.commit()
         finally:
             cursor.close()
+_RECRUITING_COMPANIES_PATH = Path(__file__).resolve().parents[2] / "recruiting_companies.json"
 DEDUPLICATION_COMPANY_EXEMPTIONS = {
-    "taskverse",
-    "thryve",
-    "versterling ag",
-    "akkodis",
-    "workwise",
-    "dis ag",
-    "amadeus fire",
-    "advergy",
-    "haystack",
-    "computer futures",
-    "instaffo",
-    "agilegrid solutions"
+    " ".join(company.split()).casefold()
+    for company in json.loads(_RECRUITING_COMPANIES_PATH.read_text(encoding="utf-8"))
 }
 
